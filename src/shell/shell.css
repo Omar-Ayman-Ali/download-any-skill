@@ -27,8 +27,9 @@
 }
 
 .shell-title {
-  font: 500 18px/1.2 var(--serif);
-  letter-spacing: -0.01em;
+  font: 500 17px/1.4 var(--serif);
+  letter-spacing: -0.015em;
+  white-space: nowrap;
   color: var(--text);
 }
 
