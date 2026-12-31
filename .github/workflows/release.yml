@@ -5,6 +5,13 @@ name: Release
 on:
   push:
     tags: ["v*"]
+  # A change to the packaging builds the installers too, without publishing them.
+  pull_request:
+    paths:
+      - .github/workflows/release.yml
+      - scripts/licenses.mjs
+      - src-tauri/Cargo.toml
+      - src-tauri/tauri.conf.json
 
 # Only the last job can change anything on GitHub, and it runs no code from this project or its
 # dependencies.
@@ -20,6 +27,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Check that the versions match the tag
+        if: github.ref_type == 'tag'
         run: |
           version="${GITHUB_REF_NAME#v}"
           test "$(jq -r .version package.json)" = "$version"
@@ -28,6 +36,7 @@ jobs:
 
   checks:
     name: Checks
+    if: github.ref_type == 'tag'
     uses: ./.github/workflows/ci.yml
 
   build:
@@ -114,6 +123,7 @@ jobs:
 
   publish:
     name: Publish
+    if: github.ref_type == 'tag'
     needs: [checks, build]
     runs-on: ubuntu-latest
     permissions:

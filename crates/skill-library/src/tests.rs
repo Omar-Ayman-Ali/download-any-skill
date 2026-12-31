@@ -833,7 +833,7 @@ fn symlink_removal_keeps_external_target_and_handles_cross_placement_links() {
     assert_eq!(
         skills[0].placements[0].link_target.as_deref(),
         Some(
-            fs::canonicalize(&external)
+            dunce::canonicalize(&external)
                 .unwrap()
                 .to_string_lossy()
                 .as_ref()
@@ -1250,7 +1250,7 @@ fn identical_symlink_to_folder_is_left_alone_and_records_origin() {
     assert_eq!(
         listed[0].placements[0].link_target.as_deref(),
         Some(
-            fs::canonicalize(&external)
+            dunce::canonicalize(&external)
                 .unwrap()
                 .to_string_lossy()
                 .as_ref()
@@ -1280,7 +1280,7 @@ fn conflict_messages_cover_folder_symlink_edited_and_multiple_destinations() {
     let claude_pdf = claude_dir.join("pdf");
     link_folder(&external_alias, &claude_pdf).unwrap();
 
-    let resolved = fs::canonicalize(&external_real).unwrap();
+    let resolved = dunce::canonicalize(&external_real).unwrap();
     let err = env.lib.install(&orig, &incoming, false).unwrap_err();
     assert_eq!(
         err,
@@ -1291,7 +1291,7 @@ fn conflict_messages_cover_folder_symlink_edited_and_multiple_destinations() {
     );
 
     // 2. Dangling symlink -> uses raw target
-    fs::remove_file(&claude_pdf).unwrap();
+    crate::remove_link(&claude_pdf).unwrap();
     let raw_missing = PathBuf::from("../nowhere/pdf");
     link_folder(&raw_missing, &claude_pdf).unwrap();
     let err = env.lib.install(&orig, &incoming, false).unwrap_err();
@@ -1355,7 +1355,7 @@ You already have a different skill in a folder named pdf. It will move to the Tr
     );
 
     // Deduplicates identical conflict messages across multiple destinations
-    fs::remove_file(&claude_pdf).unwrap();
+    crate::remove_link(&claude_pdf).unwrap();
     fs::create_dir_all(&claude_pdf).unwrap();
     fs::write(
         claude_pdf.join("SKILL.md"),
@@ -1624,7 +1624,7 @@ fn broken_symlink_skills_folder_returns_clear_error() {
     );
 
     // Also when a later destination is a broken symlink, earlier destination is untouched
-    fs::remove_file(&claude_dir).unwrap();
+    crate::remove_link(&claude_dir).unwrap();
     let codex_parent = env.home.join(".codex");
     fs::create_dir_all(&codex_parent).unwrap();
     let codex_dir = env.agent_dir(Agent::Codex);
@@ -1774,7 +1774,7 @@ fn replacing_a_link_and_its_original_says_the_original_moves() {
 
     // The original is an unedited install of ours, so only the link needs a question.
     fs::remove_dir_all(&original).unwrap();
-    fs::remove_file(&link).unwrap();
+    crate::remove_link(&link).unwrap();
     let only_shared = Settings {
         install_to: vec![Tool::Shared],
         theme: Theme::System,
@@ -1796,7 +1796,7 @@ fn replacing_a_link_and_its_original_says_the_original_moves() {
         message,
         format!(
             "pdf is a link to {}. Both are replaced, and the original moves to the Trash.",
-            fs::canonicalize(&original).unwrap().display()
+            dunce::canonicalize(&original).unwrap().display()
         )
     );
 }
