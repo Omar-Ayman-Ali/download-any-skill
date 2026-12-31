@@ -1,5 +1,5 @@
 [package]
-name = "skill-app"
+name = "download-any-skill"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

@@ -1,38 +1,38 @@
 name: Release
 
-# Push a tag like v0.1.0. The release stays a draft until every system has built and the app has started on it.
+# Push an annotated tag like v0.1.0. Its message becomes the release notes. Nothing is published
+# until every check passes and the app was installed and started on every system.
 on:
   push:
     tags: ["v*"]
 
+# Only the last job can change anything on GitHub, and it runs no code from this project or its
+# dependencies.
 permissions:
   contents: read
 
 jobs:
-  draft:
+  version:
+    name: Version
     runs-on: ubuntu-latest
-    permissions:
-      contents: write
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - name: Check that the versions match the tag
         run: |
           version="${GITHUB_REF_NAME#v}"
           test "$(jq -r .version package.json)" = "$version"
           test "$(jq -r .version src-tauri/tauri.conf.json)" = "$version"
           grep -q "^version = \"$version\"" Cargo.toml
-      - name: Create the draft
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1 ||
-            gh release create "$GITHUB_REF_NAME" --draft --verify-tag --title "Skill App $GITHUB_REF_NAME" --generate-notes
+
+  checks:
+    name: Checks
+    uses: ./.github/workflows/ci.yml
 
   build:
     name: Build (${{ matrix.name }})
-    needs: draft
-    permissions:
-      contents: write
+    needs: version
     strategy:
       fail-fast: false
       matrix:
@@ -44,36 +44,52 @@ jobs:
           - { name: macOS Intel, os: macos-latest, target: x86_64-apple-darwin }
           - { name: Windows, os: windows-latest, target: x86_64-pc-windows-msvc }
     runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    env:
+      # Lets AppImages run on a machine without FUSE.
+      APPIMAGE_EXTRACT_AND_RUN: 1
     steps:
       - uses: actions/checkout@v7
-      - uses: pnpm/action-setup@v6
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
       - uses: actions/setup-node@v7
         with:
           node-version: lts/*
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: ${{ matrix.target }}
-      - uses: Swatinem/rust-cache@v2
+      - run: rustup update stable && rustup default stable && rustup target add ${{ matrix.target }}
       - name: Install system packages
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y libwebkit2gtk-4.1-dev librsvg2-dev patchelf xdg-utils xvfb imagemagick
       - run: pnpm install --frozen-lockfile
-      - uses: tauri-apps/tauri-action@v1
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
-        with:
-          tagName: ${{ github.ref_name }}
-          releaseDraft: true
-          uploadUpdaterJson: false
-          args: --target ${{ matrix.target }}
+      - run: node scripts/licenses.mjs ${{ matrix.target }}
+      - run: pnpm tauri build --target ${{ matrix.target }}
 
-      - name: Start the app and take a picture
-        shell: bash
+      - name: Collect the installers
         run: |
-          app="target/${{ matrix.target }}/release/skill-app"
+          mkdir installers
+          cd target/${{ matrix.target }}/release/bundle
+          for file in appimage/*.AppImage deb/*.deb rpm/*.rpm dmg/*.dmg nsis/*-setup.exe; do
+            name="$(basename "$file")"
+            [ -f "$file" ] && cp "$file" "$GITHUB_WORKSPACE/installers/${name// /-}"
+          done
+          ls -l "$GITHUB_WORKSPACE/installers" && test -n "$(ls "$GITHUB_WORKSPACE/installers")"
+
+      - name: Install the app, start it and take a picture
+        run: |
           case "$RUNNER_OS" in
-            Linux) export DISPLAY=:99; Xvfb :99 -screen 0 1280x860x24 & sleep 2 ;;
-            Windows) app="$app.exe" ;;
+            Linux)
+              export DISPLAY=:99
+              Xvfb :99 -screen 0 1280x860x24 & sleep 2
+              app="$(ls "$PWD"/installers/*.AppImage)"
+              chmod +x "$app" ;;
+            macOS)
+              hdiutil attach installers/*.dmg -nobrowse -mountpoint "$RUNNER_TEMP/dmg"
+              app="$RUNNER_TEMP/dmg/Download Any Skill.app/Contents/MacOS/download-any-skill" ;;
+            Windows)
+              powershell -Command 'Start-Process -Wait (Get-Item installers\*-setup.exe) /S'
+              app="$LOCALAPPDATA/Download Any Skill/download-any-skill.exe" ;;
           esac
           "$app" & pid=$!
           sleep 25
@@ -90,15 +106,32 @@ jobs:
           name: started-${{ matrix.target }}
           path: started.png
           if-no-files-found: ignore
+      - uses: actions/upload-artifact@v7
+        with:
+          name: installers-${{ matrix.target }}
+          path: installers
+          if-no-files-found: error
 
   publish:
-    needs: build
+    name: Publish
+    needs: [checks, build]
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
+      - uses: actions/download-artifact@v7
+        with:
+          pattern: installers-*
+          path: installers
+          merge-multiple: true
       - name: Publish the release
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-        run: gh release edit "$GITHUB_REF_NAME" --draft=false --latest
+        run: |
+          ls -l installers
+          test "$(ls installers | wc -l)" = 9
+          tag="$(gh api "repos/$GH_REPO/git/ref/tags/$GITHUB_REF_NAME" --jq .object.sha)"
+          gh api "repos/$GH_REPO/git/tags/$tag" --jq .message > notes.md
+          gh release create "$GITHUB_REF_NAME" installers/* --verify-tag --latest \
+            --title "Download Any Skill $GITHUB_REF_NAME" --notes-file notes.md

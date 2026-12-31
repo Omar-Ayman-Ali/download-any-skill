@@ -1,4 +1,4 @@
-# How Skill App works
+# How Download Any Skill works
 
 A calm desktop app to search public agent skills, install one with a single click, and see every skill you
 have. This page explains the choices behind it.
@@ -57,8 +57,7 @@ The network crate never touches the disk and the disk crate never touches the ne
 - **My skills**: everything installed, filter with a count per tool, open, remove.
 - **Settings**: which tools to install for (Claude Code by default), theme.
 
-The look is close to Claude's: warm paper, serif headings, a clay accent and a quiet sidebar, in light and
-dark. The name and mark are its own, and it does not use Claude's logo or fonts.
+The look is warm paper, serif headings, a clay accent and a quiet sidebar, in light and dark.
 
 ## Search speed
 
@@ -106,10 +105,14 @@ while typing.
 
 Skills are instructions and scripts from strangers.
 
-- Reject absolute paths, `..`, backslashes, NUL, `.git`, and links inside a package.
+- Reject absolute paths, `..`, backslashes, NUL and `.git` inside a package, and on Windows also names that
+  it reads as another file. Leave out links, and say that files are missing.
 - At most 2,000 files, 25 MB per file, 60 MB in total.
-- Write to a temporary folder beside the destination, then rename. A failed install leaves nothing.
-- Never overwrite a skill silently. A name clash returns a conflict; replacing sends the old one to the Trash.
+- Write to a temporary folder beside the destination, then rename. A failed install leaves no part of a skill.
+- Never overwrite someone's work silently. A different skill with the same name, or one that was changed,
+  returns a conflict. A newer copy of an unchanged skill replaces it without a question.
+- Replacing moves the old skill aside, the new one in, and then the old one to the Trash. macOS cannot put
+  things back from the Trash, so every step that can fail comes before it.
 - Remove means Trash, never permanent delete. For a symlink, remove the link only.
 - Never run anything from a skill. Render Markdown without raw HTML or remote images.
 - Show audit results, the tools a skill pre-approves, and whether it has hooks. Only a `critical` result, or

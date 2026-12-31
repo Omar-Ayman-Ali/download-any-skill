@@ -327,7 +327,7 @@ async fn git_clone_tree(
         "-c".into(),
         "core.hooksPath=/dev/null".into(),
         "-c".into(),
-        "http.userAgent=skill-app/0.1".into(),
+        "http.userAgent=download-any-skill/0.1".into(),
         "clone".into(),
         "--depth".into(),
         "1".into(),

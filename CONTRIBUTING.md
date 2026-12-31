@@ -4,11 +4,11 @@ Thanks for helping. The most useful things are clear bug reports and small fixes
 
 ## Report a bug
 
-Search the [open issues](https://github.com/Omar-Ayman-Ali/skill-app/issues) first, then use the bug form. Say what you did, what you expected and what happened. Found a security problem? Follow [SECURITY.md](./SECURITY.md) instead.
+Search the [open issues](https://github.com/Omar-Ayman-Ali/download-any-skill/issues) first, then use the bug form. Say what you did, what you expected and what happened. Found a security problem? Follow [SECURITY.md](./SECURITY.md) instead.
 
 ## Suggest something
 
-Ideas go in [Discussions](https://github.com/Omar-Ayman-Ali/skill-app/discussions/categories/ideas). Ask there before you build a feature, so your work is not wasted.
+Ideas go in [Discussions](https://github.com/Omar-Ayman-Ali/download-any-skill/discussions/categories/ideas). Ask there before you build a feature, so your work is not wasted.
 
 A category or topic is missing or gives poor results? They are all in [`src/discover/categories.ts`](./src/discover/categories.ts), and a pull request that changes only that file is easy to accept. Try the search words in the app first.
 

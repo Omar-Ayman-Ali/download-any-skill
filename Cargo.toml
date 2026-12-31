@@ -6,7 +6,6 @@ members = ["crates/*", "src-tauri"]
 version = "0.1.0"
 edition = "2024"
 license = "MIT"
-repository = "https://github.com/Omar-Ayman-Ali/skill-app"
 
 [workspace.dependencies]
 skill-types = { path = "crates/skill-types" }

@@ -33,7 +33,10 @@ const AGENTS: [Agent; 4] = [
     Agent::Antigravity,
     Agent::Shared,
 ];
-const TEMP_PREFIX: &str = ".skill-app-tmp-";
+const TEMP_PREFIX: &str = ".download-any-skill-tmp-";
+/// The skill being replaced waits next to its place under this name. It belongs to the user, so
+/// it is never deleted.
+const ASIDE_PREFIX: &str = ".download-any-skill-old-";
 const STALE_TEMP_AGE: Duration = Duration::from_secs(60 * 60);
 
 pub struct Library {
@@ -50,14 +53,14 @@ impl Library {
             data,
             trash: Arc::new(SystemTrash),
         };
-        lib.cleanup_temp_dirs();
+        lib.clean_up_after_a_crash();
         lib
     }
 
     #[cfg(test)]
     pub(crate) fn with_trasher(home: PathBuf, data: PathBuf, trash: Arc<dyn Trasher>) -> Self {
         let lib = Self { home, data, trash };
-        lib.cleanup_temp_dirs();
+        lib.clean_up_after_a_crash();
         lib
     }
 
@@ -111,7 +114,7 @@ impl Library {
                     if !target_meta.is_dir() {
                         continue;
                     }
-                    let resolved = fs::canonicalize(&path)
+                    let resolved = dunce::canonicalize(&path)
                         .or_else(|_| fs::read_link(&path))
                         .map(|p| p.to_string_lossy().into_owned())
                         .ok();
@@ -252,7 +255,7 @@ impl Library {
             check_agent_dir(&agent_dir)?;
             // Two tools can share a folder, and people link one skills folder to another.
             // Install there once.
-            if !planned_dirs.insert(fs::canonicalize(&agent_dir).unwrap_or(agent_dir.clone())) {
+            if !planned_dirs.insert(dunce::canonicalize(&agent_dir).unwrap_or(agent_dir.clone())) {
                 continue;
             }
             let dest = safe_child_path(&agent_dir, &folder)?;
@@ -325,52 +328,61 @@ impl Library {
             }
         }
 
-        let mut swapped: Vec<SwappedDestination> = Vec::new();
-        let mut installed_dests: Vec<PathBuf> = Vec::with_capacity(staged.len());
+        let mut kept = Vec::new();
+        let mut swaps: Vec<Swap> = Vec::new();
         let mut staged = staged.into_iter();
         while let Some((plan, action)) = staged.next() {
             match action {
-                StagedAction::KeepExisting => installed_dests.push(plan.dest),
+                StagedAction::KeepExisting => kept.push(plan.dest),
                 StagedAction::Swap { existing, temp_dir } => {
-                    match swap_into_place(&plan.dest, existing, temp_dir, self.trash.as_ref()) {
-                        Ok(done) => {
-                            installed_dests.push(done.dest.clone());
-                            swapped.push(done);
-                        }
+                    match Swap::start(plan.dest, existing, temp_dir) {
+                        Ok(swap) => swaps.push(swap),
                         Err(err) => {
                             // Temporary folders still waiting would keep the new folders from going.
                             drop(staged);
-                            rollback_swapped(&swapped, self.trash.as_ref());
-                            for dir in created_dirs.iter().rev() {
-                                let _ = fs::remove_dir(dir);
-                            }
-                            return Err(err);
+                            return Err(undo_install(err, swaps, &created_dirs));
                         }
                     }
                 }
             }
         }
 
-        let installed_at = unix_seconds();
-        for dest in &installed_dests {
-            let key = dest.to_string_lossy().into_owned();
-            manifest.entries.insert(
-                key,
-                ManifestEntry {
-                    origin: origin.clone(),
-                    installed_at,
-                    skill_md_hash: sha256_hex(skill_md_bytes),
-                    content_hash: pkg_hash.clone(),
-                },
-            );
+        let before = manifest.clone();
+        let entry = ManifestEntry {
+            origin: origin.clone(),
+            installed_at: unix_seconds(),
+            skill_md_hash: sha256_hex(skill_md_bytes),
+            content_hash: pkg_hash,
+        };
+        for dest in kept.iter().chain(swaps.iter().map(|swap| &swap.dest)) {
+            manifest.insert(dest, entry.clone());
+        }
+        if let Err(err) = write_manifest(&self.data, &manifest) {
+            return Err(undo_install(err, swaps, &created_dirs));
         }
 
-        if let Err(err) = write_manifest(&self.data, &manifest) {
-            rollback_swapped(&swapped, self.trash.as_ref());
-            for dir in created_dirs.iter().rev() {
-                let _ = fs::remove_dir(dir);
+        // Everything is in place, so the old skills can go. What is in the Trash cannot be put back
+        // on every system, so this comes last, and links go after the folders, which can fail.
+        let (folders, links): (Vec<_>, Vec<_>) =
+            swaps.into_iter().partition(|swap| swap.replaces_folder());
+        let mut folders = folders.into_iter();
+        let mut replaced: Vec<PathBuf> = Vec::new();
+        while let Some(swap) = folders.next() {
+            if let Err(err) = swap.trash_old(self.trash.as_ref()) {
+                let rest = folders.chain(links).collect();
+                let mut err = undo_install(err, rest, &created_dirs);
+                let mut manifest = before;
+                for dest in &replaced {
+                    manifest.insert(dest, entry.clone());
+                    err = add_note(err, &format!("{} was already replaced.", dest.display()));
+                }
+                let _ = write_manifest(&self.data, &manifest);
+                return Err(err);
             }
-            return Err(err);
+            replaced.push(swap.dest);
+        }
+        for swap in links {
+            swap.unlink_old();
         }
 
         let id = skill_id(&folder, skill_md_bytes);
@@ -421,7 +433,7 @@ impl Library {
         // Two placements can be the same folder seen through a linked skills folder,
         // so one may already be gone when its turn comes.
         for path in links {
-            if let Err(err) = fs::remove_file(&path)
+            if let Err(err) = remove_link(&path)
                 && err.kind() != ErrorKind::NotFound
             {
                 self.prune_manifest(&removed_paths);
@@ -465,7 +477,7 @@ impl Library {
         let _ = write_manifest(&self.data, &manifest);
     }
 
-    fn cleanup_temp_dirs(&self) {
+    fn clean_up_after_a_crash(&self) {
         let now = SystemTime::now();
         for agent in AGENTS {
             let dir = self.agent_dir(agent);
@@ -473,38 +485,46 @@ impl Library {
                 continue;
             };
             for entry in entries.flatten() {
-                if !entry
-                    .file_name()
-                    .to_str()
-                    .is_some_and(|name| name.starts_with(TEMP_PREFIX))
-                {
+                let file_name = entry.file_name();
+                let Some(name) = file_name.to_str() else {
                     continue;
-                }
+                };
                 let path = entry.path();
                 let Ok(meta) = fs::symlink_metadata(&path) else {
                     continue;
                 };
-                if meta.file_type().is_symlink() || !meta.is_dir() {
-                    continue;
-                }
-                let Ok(modified) = meta.modified() else {
-                    continue;
-                };
-                let Ok(age) = now.duration_since(modified) else {
-                    continue;
-                };
-                if age > STALE_TEMP_AGE {
+                if let Some(skill) = name.strip_prefix(ASIDE_PREFIX) {
+                    self.rescue_old_skill(&path, &meta, &dir.join(skill));
+                } else if name.starts_with(TEMP_PREFIX)
+                    && meta.is_dir()
+                    && meta.modified().is_ok_and(|at| {
+                        now.duration_since(at).is_ok_and(|age| age > STALE_TEMP_AGE)
+                    })
+                {
                     let _ = fs::remove_dir_all(&path);
                 }
             }
         }
     }
 
+    /// Finishes a replacement that was cut off: the old skill goes back to its place, or to the
+    /// Trash if the new one is already there.
+    fn rescue_old_skill(&self, aside: &Path, meta: &fs::Metadata, place: &Path) {
+        let _ = match inspect_destination(place) {
+            Ok(None) => rename(aside, place).map_err(|err| SkillError::Disk(err.to_string())),
+            Ok(Some(_)) if meta.file_type().is_symlink() => {
+                remove_link(aside).map_err(|err| SkillError::Disk(err.to_string()))
+            }
+            Ok(Some(_)) => self.trash.trash(aside),
+            Err(err) => Err(err),
+        };
+    }
+
     fn agent_dir(&self, agent: Agent) -> PathBuf {
         match agent {
             Agent::Claude => self.home.join(".claude").join("skills"),
             Agent::Codex => self.home.join(".codex").join("skills"),
-            Agent::Antigravity => self.home.join(".gemini/config/skills"),
+            Agent::Antigravity => self.home.join(".gemini").join("config").join("skills"),
             Agent::Shared => self.home.join(".agents").join("skills"),
         }
     }
@@ -536,15 +556,146 @@ struct InstallPlan {
     action: PlannedAction,
 }
 
-enum ReplacedItem {
-    None,
-    Symlink(PathBuf),
-    Trashed,
+/// One folder where the new skill took its place, and what was there before.
+struct Swap {
+    dest: PathBuf,
+    /// Where the new skill was prepared. Deleted with everything in it when this is dropped.
+    temp_dir: TempDir,
+    old: Option<(PathBuf, ExistingKind)>,
 }
 
-struct SwappedDestination {
-    dest: PathBuf,
-    replaced: ReplacedItem,
+impl Swap {
+    /// Moves the old skill aside and the new one in. Changes nothing when it fails.
+    fn start(dest: PathBuf, existing: Option<ExistingKind>, temp_dir: TempDir) -> Result<Self> {
+        let old = match existing {
+            None => None,
+            Some(kind) => {
+                let aside = aside_path(&dest)?;
+                rename(&dest, &aside).map_err(|err| {
+                    SkillError::Disk(format!("Could not replace '{}': {err}", dest.display()))
+                })?;
+                Some((aside, kind))
+            }
+        };
+        let swap = Self {
+            dest,
+            temp_dir,
+            old,
+        };
+        if let Err(err) = rename(swap.temp_dir.path(), &swap.dest) {
+            let err = SkillError::Disk(format!(
+                "Could not move the new skill into '{}': {err}.",
+                swap.dest.display()
+            ));
+            return Err(match swap.put_old_back() {
+                Ok(()) => err,
+                Err(note) => add_note(err, &note),
+            });
+        }
+        Ok(swap)
+    }
+
+    fn replaces_folder(&self) -> bool {
+        self.old
+            .as_ref()
+            .is_some_and(|(_, kind)| *kind != ExistingKind::Symlink)
+    }
+
+    /// Puts everything back as it was. An error says where the old skill is.
+    fn undo(&self) -> std::result::Result<(), String> {
+        if rename(&self.dest, self.temp_dir.path()).is_err() {
+            // Only the new skill is there, and the old one needs the place.
+            let _ = fs::remove_dir_all(&self.dest);
+        }
+        self.put_old_back()
+    }
+
+    fn put_old_back(&self) -> std::result::Result<(), String> {
+        let Some((aside, _)) = &self.old else {
+            return Ok(());
+        };
+        rename(aside, &self.dest).map_err(|err| {
+            format!(
+                "The previous skill could not be put back ({err}). It is in '{}'.",
+                aside.display()
+            )
+        })
+    }
+
+    /// The Trash remembers where a folder was, so the old skill goes there from its own place.
+    /// When that fails, everything is as it was before.
+    fn trash_old(&self, trash: &dyn Trasher) -> Result<()> {
+        self.undo().map_err(SkillError::Disk)?;
+        trash.trash(&self.dest)?;
+        rename(self.temp_dir.path(), &self.dest).map_err(|err| {
+            SkillError::Disk(format!(
+                "Could not move the new skill into '{}': {err}. The previous skill is in the Trash.",
+                self.dest.display()
+            ))
+        })
+    }
+
+    fn unlink_old(&self) {
+        if let Some((aside, ExistingKind::Symlink)) = &self.old {
+            let _ = remove_link(aside);
+        }
+    }
+}
+
+/// Undoes what an install did so far and returns `err`, with a note about anything that could
+/// not be put back.
+fn undo_install(mut err: SkillError, swaps: Vec<Swap>, created_dirs: &[PathBuf]) -> SkillError {
+    for swap in swaps.iter().rev() {
+        if let Err(note) = swap.undo() {
+            err = add_note(err, &note);
+        }
+    }
+    // The temporary folders have to go before the folders they are in.
+    drop(swaps);
+    for dir in created_dirs.iter().rev() {
+        let _ = fs::remove_dir(dir);
+    }
+    err
+}
+
+fn add_note(err: SkillError, note: &str) -> SkillError {
+    match err {
+        SkillError::Disk(message) => SkillError::Disk(format!("{message} {note}")),
+        other => other,
+    }
+}
+
+fn aside_path(dest: &Path) -> Result<PathBuf> {
+    let name = dest
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| SkillError::Unsafe(format!("Invalid skill path '{}'.", dest.display())))?;
+    Ok(dest.with_file_name(format!("{ASIDE_PREFIX}{name}")))
+}
+
+/// Virus scanners on Windows hold on to new files for a moment, so there it tries a few times.
+fn rename(from: &Path, to: &Path) -> std::io::Result<()> {
+    for _ in 0..10 {
+        match fs::rename(from, to) {
+            Err(err) if cfg!(windows) && err.kind() == ErrorKind::PermissionDenied => {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            done => return done,
+        }
+    }
+    fs::rename(from, to)
+}
+
+/// Removes a link and leaves what it points to alone.
+fn remove_link(link: &Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::FileTypeExt;
+        if fs::symlink_metadata(link)?.file_type().is_symlink_dir() {
+            return fs::remove_dir(link);
+        }
+    }
+    fs::remove_file(link)
 }
 
 fn check_agent_dir(agent_dir: &Path) -> Result<()> {
@@ -567,7 +718,7 @@ fn conflict_message(
     conflicts: &[(PathBuf, ExistingKind, bool)],
     plans: &[InstallPlan],
 ) -> String {
-    let real = |path: &Path| fs::canonicalize(path).ok();
+    let real = |path: &Path| dunce::canonicalize(path).ok();
     let mut messages: Vec<String> = Vec::new();
     for (dest, kind, is_our_origin) in conflicts {
         let message = match kind {
@@ -661,96 +812,6 @@ fn stage_package(agent_dir: &Path, package: &SkillPackage) -> Result<TempDir> {
     }
 
     Ok(temp_dir)
-}
-
-fn swap_into_place(
-    dest: &Path,
-    existing: Option<ExistingKind>,
-    temp_dir: TempDir,
-    trash: &dyn Trasher,
-) -> Result<SwappedDestination> {
-    let replaced = match existing {
-        None => ReplacedItem::None,
-        Some(ExistingKind::Symlink) => {
-            let link_target = fs::read_link(dest).map_err(|err| {
-                SkillError::Disk(format!(
-                    "Could not read symlink '{}': {err}",
-                    dest.display()
-                ))
-            })?;
-            fs::remove_file(dest).map_err(|err| {
-                SkillError::Disk(format!(
-                    "Could not remove symlink '{}': {err}",
-                    dest.display()
-                ))
-            })?;
-            ReplacedItem::Symlink(link_target)
-        }
-        Some(ExistingKind::Directory | ExistingKind::Other) => {
-            trash.trash(dest)?;
-            ReplacedItem::Trashed
-        }
-    };
-
-    let staging_path = temp_dir.path().to_path_buf();
-    if let Err(err) = fs::rename(&staging_path, dest) {
-        drop(temp_dir);
-        let restored = restore_replaced(dest, &replaced, trash);
-        let note = match (&replaced, restored) {
-            (ReplacedItem::None, _) => String::new(),
-            (_, Ok(())) => " The previous skill was put back.".into(),
-            (ReplacedItem::Trashed, Err(_)) => {
-                " The previous skill could not be put back automatically and is in the Trash."
-                    .into()
-            }
-            (ReplacedItem::Symlink(_), Err(_)) => {
-                " The previous symlink could not be restored.".into()
-            }
-        };
-        return Err(SkillError::Disk(format!(
-            "Could not move the new skill into '{}': {err}.{note}",
-            dest.display()
-        )));
-    }
-
-    let _ = temp_dir.keep();
-    Ok(SwappedDestination {
-        dest: dest.to_path_buf(),
-        replaced,
-    })
-}
-
-fn rollback_swapped(swapped: &[SwappedDestination], trash: &dyn Trasher) {
-    for item in swapped.iter().rev() {
-        let _ = fs::remove_dir_all(&item.dest);
-        let _ = restore_replaced(&item.dest, &item.replaced, trash);
-    }
-}
-
-fn restore_replaced(dest: &Path, replaced: &ReplacedItem, trash: &dyn Trasher) -> Result<()> {
-    match replaced {
-        ReplacedItem::None => Ok(()),
-        ReplacedItem::Symlink(target) => create_symlink(target, dest),
-        ReplacedItem::Trashed => trash.restore(dest),
-    }
-}
-
-#[cfg(unix)]
-fn create_symlink(target: &Path, link: &Path) -> Result<()> {
-    std::os::unix::fs::symlink(target, link).map_err(|err| {
-        SkillError::Disk(format!(
-            "Could not restore symlink '{}': {err}",
-            link.display()
-        ))
-    })
-}
-
-#[cfg(not(unix))]
-fn create_symlink(_target: &Path, link: &Path) -> Result<()> {
-    Err(SkillError::Disk(format!(
-        "Could not restore symlink '{}'.",
-        link.display()
-    )))
 }
 
 #[cfg(unix)]

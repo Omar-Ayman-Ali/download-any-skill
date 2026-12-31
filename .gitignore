@@ -3,3 +3,6 @@ dist
 target
 src-tauri/gen
 *.log
+
+# Made by scripts/licenses.mjs for the installers.
+third-party-licenses/dependencies.txt

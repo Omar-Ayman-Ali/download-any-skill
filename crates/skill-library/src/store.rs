@@ -20,6 +20,13 @@ pub(crate) struct Manifest {
     pub(crate) entries: BTreeMap<String, ManifestEntry>,
 }
 
+impl Manifest {
+    pub(crate) fn insert(&mut self, folder: &Path, entry: ManifestEntry) {
+        self.entries
+            .insert(folder.to_string_lossy().into_owned(), entry);
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct ManifestEntry {
     pub(crate) origin: SkillRef,
@@ -32,56 +39,26 @@ pub(crate) struct ManifestEntry {
 
 pub(crate) trait Trasher: Send + Sync {
     fn trash(&self, path: &Path) -> Result<()>;
-    /// Puts back what was last trashed from `path`.
-    fn restore(&self, path: &Path) -> Result<()>;
 }
 
 pub(crate) struct SystemTrash;
 
 impl Trasher for SystemTrash {
     fn trash(&self, path: &Path) -> Result<()> {
-        trash::delete(path).map_err(|err| {
+        #[cfg_attr(not(target_os = "macos"), expect(unused_mut))]
+        let mut trash = trash::TrashContext::new();
+        // The default asks Finder to do it, which needs a permission the app does not have.
+        #[cfg(target_os = "macos")]
+        {
+            use trash::macos::{DeleteMethod, TrashContextExtMacos};
+            trash.set_delete_method(DeleteMethod::NsFileManager);
+        }
+        trash.delete(path).map_err(|err| {
             SkillError::Disk(format!(
                 "Could not move '{}' to the Trash: {err}",
                 path.display()
             ))
         })
-    }
-
-    #[cfg(any(target_os = "linux", target_os = "windows"))]
-    fn restore(&self, path: &Path) -> Result<()> {
-        // The Trash records where a folder really was, with links in its parents resolved.
-        let real = match (path.parent().map(fs::canonicalize), path.file_name()) {
-            (Some(Ok(parent)), Some(name)) => parent.join(name),
-            _ => path.to_path_buf(),
-        };
-        let items = trash::os_limited::list().map_err(|err| {
-            SkillError::Disk(format!("Could not inspect the Trash to restore: {err}"))
-        })?;
-        let item = items
-            .into_iter()
-            .filter(|item| item.original_path() == real)
-            .max_by_key(|item| item.time_deleted)
-            .ok_or_else(|| {
-                SkillError::Disk(format!(
-                    "Could not find '{}' in the Trash to restore.",
-                    path.display()
-                ))
-            })?;
-        trash::os_limited::restore_all([item]).map_err(|err| {
-            SkillError::Disk(format!(
-                "Could not restore '{}' from the Trash: {err}",
-                path.display()
-            ))
-        })
-    }
-
-    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
-    fn restore(&self, path: &Path) -> Result<()> {
-        Err(SkillError::Disk(format!(
-            "Could not automatically restore '{}' from the Trash.",
-            path.display()
-        )))
     }
 }
 

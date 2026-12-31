@@ -14,7 +14,7 @@ use sha1::{Digest, Sha1};
 use skill_types::{PackageFile, Result, SkillError};
 use tokio::sync::watch;
 
-pub const USER_AGENT: &str = "skill-app/0.1";
+pub const USER_AGENT: &str = "download-any-skill/0.1";
 pub const MAX_FILES: usize = 2_000;
 pub const MAX_FILE_BYTES: u64 = 25 * 1024 * 1024;
 pub const MAX_TOTAL_BYTES: u64 = 60 * 1024 * 1024;
