@@ -1,0 +1,182 @@
+.button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  border: 1px solid transparent;
+  border-radius: var(--radius-small);
+  background: none;
+  font-weight: 500;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background-color 120ms var(--ease), scale 160ms var(--ease);
+}
+.button:active:not(:disabled, [aria-disabled="true"]) { scale: var(--press); }
+.button-medium { height: 38px; padding: 0 16px; font-size: 14px; }
+.button-small { height: 32px; padding: 0 12px; font-size: 13px; }
+.button-icon { padding: 0; }
+.button-icon.button-medium { width: 38px; }
+.button-icon.button-small { width: 32px; }
+.button-primary { background: var(--fill); color: var(--on-fill); }
+.button-primary:hover { background: var(--fill-hover); }
+.button-secondary { background: var(--surface); border-color: var(--line-strong); }
+.button-secondary:hover, .button-ghost:hover { background-color: var(--hover); }
+.button-ghost { color: var(--text-soft); }
+.button-danger { background: var(--bad); color: var(--page); }
+.button-danger:hover { background: var(--bad-hover); }
+.button:disabled { opacity: 0.5; cursor: default; }
+.button[aria-busy="true"] { cursor: progress; }
+
+.install-small { width: 108px; }
+.install-medium { width: 128px; }
+.install-done {
+  color: var(--good);
+  cursor: default;
+}
+.install-done.button:hover { background: none; }
+.install-state { display: inline-flex; align-items: center; gap: inherit; }
+.install-changed { animation: install-swap 180ms var(--ease); }
+/* The tick is drawn from its short end. */
+.install-done .install-changed path {
+  stroke-dasharray: 23;
+  animation: install-tick 300ms var(--ease) 80ms backwards;
+}
+@keyframes install-swap { from { opacity: 0; scale: var(--grow); } }
+@keyframes install-tick { from { stroke-dashoffset: -23; } }
+
+.spinner {
+  width: 14px;
+  height: 14px;
+  border: 2px solid currentColor;
+  border-right-color: transparent;
+  border-radius: 50%;
+  animation: spin 700ms linear infinite;
+}
+@keyframes spin { to { rotate: 1turn; } }
+
+.badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 8px;
+  border-radius: 99px;
+  background: var(--selected);
+  color: var(--text-soft);
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 20px;
+  white-space: nowrap;
+}
+.badge-good { background: var(--good-wash); color: var(--good); }
+.badge-warn { background: var(--warn-wash); color: var(--warn); }
+.badge-bad { background: var(--bad-wash); color: var(--bad); }
+
+.notice {
+  display: grid;
+  justify-items: center;
+  gap: 10px;
+  max-width: 440px;
+  margin: 0 auto;
+  padding: 72px 24px;
+  text-align: center;
+}
+.notice h2 { font: 400 22px/1.3 var(--serif); }
+.notice p { color: var(--text-soft); }
+.notice .button { margin-top: 8px; }
+
+.dialog {
+  width: min(440px, calc(100vw - 32px));
+  padding: 24px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-large);
+  background: var(--surface);
+  color: var(--text);
+  box-shadow: var(--shadow-high);
+  transition: opacity 180ms var(--ease), scale 180ms var(--ease);
+}
+.dialog::backdrop {
+  background: var(--scrim);
+  transition: opacity 180ms var(--ease);
+}
+@starting-style {
+  .dialog { opacity: 0; scale: var(--grow); }
+  .dialog::backdrop { opacity: 0; }
+}
+.dialog-leaving, .dialog-leaving::backdrop { opacity: 0; transition-duration: 120ms; }
+.dialog-leaving { scale: var(--grow); pointer-events: none; }
+.dialog h2 { font: 400 22px/1.3 var(--serif); overflow-wrap: anywhere; }
+.dialog p { margin-top: 8px; color: var(--text-soft); }
+.dialog ul {
+  margin: 14px 0 0;
+  padding: 10px 12px;
+  border-radius: var(--radius-small);
+  background: var(--page);
+  font: 12.5px/1.6 var(--mono);
+  list-style: none;
+  overflow-wrap: anywhere;
+}
+.dialog-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 24px; }
+
+.toasts {
+  position: fixed;
+  right: 20px;
+  bottom: 20px;
+  z-index: 10;
+  display: grid;
+  justify-items: end;
+  max-width: min(420px, calc(100vw - 40px));
+}
+/* Opens and closes a gap for the toast, so the others move over instead of jumping. */
+.toast-slot {
+  display: grid;
+  grid-template-rows: 1fr;
+  transition: grid-template-rows 200ms var(--ease), opacity 200ms var(--ease);
+}
+.toast-room { min-height: 0; }
+@starting-style {
+  .toast-slot { grid-template-rows: 0fr; opacity: 0; }
+}
+.toast-leaving { grid-template-rows: 0fr; opacity: 0; pointer-events: none; }
+.toast {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 8px 8px 14px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: var(--surface);
+  box-shadow: var(--shadow-high);
+  font-size: 14px;
+  overflow-wrap: anywhere;
+  margin-top: 8px;
+}
+.toast svg { flex: none; }
+.toast-success > svg { color: var(--good); }
+.toast-warning > svg { color: var(--warn); }
+.toast-error > svg { color: var(--bad); }
+@media (max-width: 700px) {
+  /* Clears the bottom bar in src/shell. */
+  .toasts { bottom: 76px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .toast-slot { transition-property: opacity; }
+}
+
+.markdown { overflow-wrap: anywhere; }
+.markdown > :first-child { margin-top: 0; }
+.markdown :is(h1, h2, h3, h4) { margin: 1.6em 0 0.5em; font-family: var(--serif); font-weight: 600; line-height: 1.3; }
+.markdown h1 { font-size: 24px; }
+.markdown h2 { font-size: 20px; }
+.markdown :is(h3, h4) { font-size: 17px; }
+.markdown :is(p, ul, ol, pre, blockquote, .markdown-table) { margin: 0 0 1em; }
+.markdown :is(ul, ol) { padding-left: 1.5em; }
+.markdown li + li { margin-top: 0.3em; }
+.markdown a { color: var(--accent-text); text-underline-offset: 2px; }
+.markdown code { padding: 1px 5px; border-radius: 5px; background: var(--selected); font: 0.88em var(--mono); }
+.markdown pre { padding: 14px 16px; border: 1px solid var(--line); border-radius: var(--radius); background: var(--sidebar); overflow-x: auto; }
+.markdown pre code { padding: 0; background: none; font-size: 13px; overflow-wrap: normal; }
+.markdown blockquote { padding-left: 14px; border-left: 3px solid var(--line-strong); color: var(--text-soft); }
+.markdown-table { overflow-x: auto; }
+.markdown table { border-collapse: collapse; font-size: 14px; }
+.markdown :is(th, td) { padding: 7px 14px 7px 0; border-bottom: 1px solid var(--line); text-align: left; vertical-align: top; }
+.markdown hr { border: 0; border-top: 1px solid var(--line); margin: 2em 0; }

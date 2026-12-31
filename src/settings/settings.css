@@ -1,0 +1,349 @@
+/* Styles for src/settings. Prefix every class with "settings-". */
+
+.settings-page {
+  min-width: 0;
+}
+
+.settings-header {
+  margin-bottom: 32px;
+}
+
+.settings-section + .settings-section {
+  margin-top: 36px;
+}
+
+.settings-fieldset {
+  margin: 0;
+  padding: 0;
+  border: 0;
+  min-width: 0;
+}
+
+.settings-section-title {
+  margin-bottom: 12px;
+  color: var(--text);
+  font: 500 15px/1.4 var(--sans);
+}
+
+.settings-card {
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: var(--surface);
+  overflow: hidden;
+}
+
+.settings-folder {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  min-height: 44px;
+  padding: 14px 16px;
+  cursor: pointer;
+  transition: background-color 120ms var(--ease);
+}
+
+.settings-folder + .settings-folder {
+  border-top: 1px solid var(--line);
+}
+
+.settings-folder:hover {
+  background: var(--hover);
+}
+
+.settings-folder-locked {
+  cursor: default;
+}
+
+.settings-folder-locked:hover {
+  background: none;
+}
+
+.settings-checkbox {
+  appearance: none;
+  -webkit-appearance: none;
+  position: relative;
+  width: 18px;
+  height: 18px;
+  margin: 2px 0 0;
+  flex: none;
+  border: 1.5px solid var(--line-strong);
+  border-radius: 5px;
+  background: var(--surface);
+  cursor: pointer;
+  transition: background-color 120ms var(--ease), border-color 120ms var(--ease);
+}
+
+.settings-checkbox:checked {
+  border-color: var(--fill);
+  background: var(--fill);
+}
+
+.settings-checkbox::after {
+  content: "";
+  position: absolute;
+  left: 5px;
+  top: 2px;
+  width: 5px;
+  height: 9px;
+  border: solid var(--on-fill);
+  border-width: 0 2px 2px 0;
+  rotate: 42deg;
+  opacity: 0;
+  transition: opacity 100ms var(--ease);
+}
+
+.settings-checkbox:checked::after {
+  opacity: 1;
+}
+
+.settings-checkbox-draw:checked::after {
+  animation: settings-tick 220ms linear backwards;
+}
+
+/* Reveals the border-drawn tick from its short end along the bottom edge, then up the long edge. */
+@keyframes settings-tick {
+  0% {
+    clip-path: polygon(0 100%, 0 100%, 0 calc(100% - 2px), 0 calc(100% - 2px));
+    animation-timing-function: linear;
+  }
+  42% {
+    clip-path: polygon(0 100%, 100% 100%, 100% calc(100% - 2px), 0 calc(100% - 2px));
+    animation-timing-function: var(--ease);
+  }
+  100% {
+    clip-path: polygon(0 100%, 100% 100%, 100% 0, 0 0);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .settings-checkbox-draw:checked::after {
+    animation: none;
+  }
+}
+
+.settings-checkbox:disabled {
+  cursor: default;
+}
+
+.settings-folder-body {
+  flex: 1;
+  min-width: 0;
+  display: grid;
+  gap: 3px;
+}
+
+.settings-folder-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px 10px;
+}
+
+.settings-folder-name {
+  color: var(--text);
+  font-size: 14.5px;
+  font-weight: 500;
+}
+
+.settings-folder-hint {
+  color: var(--text-faint);
+  font-size: 12.5px;
+}
+
+.settings-folder-about {
+  color: var(--text-soft);
+  font-size: 13px;
+  line-height: 1.45;
+}
+
+.settings-folder-path {
+  color: var(--text-soft);
+  font: 12.5px/1.45 var(--mono);
+  overflow-wrap: anywhere;
+}
+
+.settings-note {
+  margin-top: 10px;
+  color: var(--text-faint);
+  font-size: 13px;
+  animation: fade 160ms var(--ease);
+}
+
+.settings-error {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 14px 16px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: var(--bad-wash);
+  color: var(--bad);
+  font-size: 14px;
+}
+
+.settings-segmented {
+  isolation: isolate;
+  display: inline-grid;
+  grid-template-columns: repeat(3, minmax(84px, 1fr));
+  gap: 2px;
+  padding: 3px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-small);
+  background: var(--sidebar);
+}
+
+.settings-segment {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 36px;
+  padding: 0 16px;
+  border-radius: 6px;
+  color: var(--text-soft);
+  font-size: 14px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background-color 120ms var(--ease), color 120ms var(--ease);
+}
+
+.settings-segment:hover {
+  color: var(--text);
+  background: var(--hover);
+}
+
+.settings-segment-active,
+.settings-segment-active:hover {
+  background: none;
+  color: var(--text);
+}
+
+/* Glides over from the last choice. See usePillGlide. */
+.settings-segment-active::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  border-radius: inherit;
+  background: var(--surface);
+  box-shadow: inset 0 0 0 1px var(--line);
+}
+
+.settings-radio {
+  position: absolute;
+  opacity: 0;
+  inset: 0;
+  margin: 0;
+  cursor: pointer;
+}
+
+.settings-segment:has(.settings-radio:focus-visible) {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.settings-source {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 14px 16px;
+}
+
+.settings-source + .settings-source {
+  border-top: 1px solid var(--line);
+}
+
+.settings-source-body {
+  flex: 1;
+  min-width: 0;
+  display: grid;
+  gap: 2px;
+}
+
+.settings-source-name {
+  color: var(--text);
+  font-size: 14.5px;
+  font-weight: 500;
+}
+
+.settings-source-desc {
+  color: var(--text-soft);
+  font-size: 13.5px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+.settings-source-link {
+  flex: none;
+}
+
+.settings-disclaimer {
+  margin-top: 12px;
+  color: var(--text-faint);
+  font-size: 13.5px;
+  line-height: 1.45;
+}
+
+/* Skeleton */
+@keyframes settings-pulse {
+  0%, 100% { opacity: 0.55; }
+  50% { opacity: 1; }
+}
+
+.settings-skel-row {
+  height: 62px;
+  padding: 14px 16px;
+  position: relative;
+}
+
+.settings-skel-row + .settings-skel-row {
+  border-top: 1px solid var(--line);
+}
+
+.settings-skel-row::before {
+  content: "";
+  display: block;
+  width: 52%;
+  height: 14px;
+  border-radius: 6px;
+  background: var(--selected);
+  animation: settings-pulse 1.4s var(--ease) infinite;
+}
+
+.settings-skel-row::after {
+  content: "";
+  display: block;
+  width: 72%;
+  height: 12px;
+  margin-top: 8px;
+  border-radius: 6px;
+  background: var(--selected);
+  animation: settings-pulse 1.4s var(--ease) infinite;
+}
+
+@media (max-width: 500px) {
+  .settings-section + .settings-section {
+    margin-top: 28px;
+  }
+
+  .settings-segmented {
+    display: grid;
+    width: 100%;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+
+  .settings-segment {
+    padding: 0 8px;
+  }
+
+  .settings-source {
+    align-items: flex-start;
+  }
+}
+
+.settings-fieldset > legend {
+  padding: 0;
+}

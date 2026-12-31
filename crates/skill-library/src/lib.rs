@@ -1,0 +1,854 @@
+//! Reads and changes the skills on this computer. Never touches the network.
+
+mod store;
+mod validate;
+
+#[cfg(test)]
+mod tests;
+
+use std::collections::{BTreeMap, HashSet};
+use std::fs;
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, SystemTime};
+
+use skill_types::{
+    Agent, AgentFolder, FileInfo, InstalledDetail, InstalledSkill, Placement, Result, Settings,
+    SkillError, SkillPackage, SkillRef, split_frontmatter,
+};
+use tempfile::TempDir;
+
+use crate::store::{
+    ManifestEntry, SystemTrash, Trasher, dir_content_hash, package_content_hash, read_manifest,
+    read_settings, sha256_hex, skill_id, unix_seconds, write_manifest, write_settings,
+};
+use crate::validate::{
+    MAX_FILES, folder_name, safe_child_path, validate_package, verify_direct_child,
+};
+
+const AGENTS: [Agent; 4] = [
+    Agent::Claude,
+    Agent::Codex,
+    Agent::Antigravity,
+    Agent::Shared,
+];
+const TEMP_PREFIX: &str = ".skill-app-tmp-";
+const STALE_TEMP_AGE: Duration = Duration::from_secs(60 * 60);
+
+pub struct Library {
+    home: PathBuf,
+    data: PathBuf,
+    trash: Arc<dyn Trasher>,
+}
+
+impl Library {
+    /// `home` holds the agents' skill folders. `data` is this app's own folder.
+    pub fn new(home: PathBuf, data: PathBuf) -> Self {
+        let lib = Self {
+            home,
+            data,
+            trash: Arc::new(SystemTrash),
+        };
+        lib.cleanup_temp_dirs();
+        lib
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_trasher(home: PathBuf, data: PathBuf, trash: Arc<dyn Trasher>) -> Self {
+        let lib = Self { home, data, trash };
+        lib.cleanup_temp_dirs();
+        lib
+    }
+
+    pub fn folders(&self) -> Vec<AgentFolder> {
+        AGENTS
+            .into_iter()
+            .map(|agent| {
+                let path = self.agent_dir(agent);
+                let exists = path.is_dir();
+                AgentFolder {
+                    agent,
+                    path: path.to_string_lossy().into_owned(),
+                    exists,
+                }
+            })
+            .collect()
+    }
+
+    pub fn settings(&self) -> Settings {
+        read_settings(&self.data)
+    }
+
+    pub fn save_settings(&self, settings: &Settings) -> Result<()> {
+        write_settings(&self.data, settings)
+    }
+
+    pub fn list(&self) -> Result<Vec<InstalledSkill>> {
+        let manifest = read_manifest(&self.data);
+        let mut grouped: BTreeMap<String, InstalledSkill> = BTreeMap::new();
+
+        for agent in AGENTS {
+            let dir = self.agent_dir(agent);
+            let entries = match fs::read_dir(&dir) {
+                Ok(entries) => entries,
+                Err(_) => continue,
+            };
+
+            for entry in entries.flatten() {
+                let folder = entry.file_name().to_string_lossy().into_owned();
+                if folder.starts_with('.') {
+                    continue;
+                }
+                let path = entry.path();
+                let Ok(symlink_meta) = fs::symlink_metadata(&path) else {
+                    continue;
+                };
+                let link_target = if symlink_meta.file_type().is_symlink() {
+                    let Ok(target_meta) = fs::metadata(&path) else {
+                        continue;
+                    };
+                    if !target_meta.is_dir() {
+                        continue;
+                    }
+                    let resolved = fs::canonicalize(&path)
+                        .or_else(|_| fs::read_link(&path))
+                        .map(|p| p.to_string_lossy().into_owned())
+                        .ok();
+                    Some(resolved.unwrap_or_default())
+                } else if symlink_meta.is_dir() {
+                    None
+                } else {
+                    continue;
+                };
+
+                let skill_md_path = path.join("SKILL.md");
+                let Ok(skill_md_bytes) = fs::read(&skill_md_path) else {
+                    continue;
+                };
+
+                let id = skill_id(&folder, &skill_md_bytes);
+                let path_str = path.to_string_lossy().into_owned();
+
+                let manifest_match = manifest
+                    .entries
+                    .get(&path_str)
+                    .filter(|entry| entry.skill_md_hash == sha256_hex(&skill_md_bytes))
+                    .cloned();
+
+                let placement = Placement {
+                    agent,
+                    path: path_str,
+                    link_target,
+                };
+
+                match grouped.get_mut(&id) {
+                    Some(existing) => {
+                        existing.placements.push(placement);
+                        if let Some(m) = manifest_match {
+                            let replace_origin =
+                                existing.installed_at.is_none_or(|ts| m.installed_at > ts);
+                            if replace_origin {
+                                existing.origin = Some(m.origin);
+                                existing.installed_at = Some(m.installed_at);
+                            }
+                        }
+                    }
+                    None => {
+                        let text = String::from_utf8_lossy(&skill_md_bytes);
+                        let (front, _) = split_frontmatter(&text);
+                        let name = front.name.unwrap_or_else(|| folder.clone());
+                        let description = front.description.unwrap_or_default();
+                        grouped.insert(
+                            id.clone(),
+                            InstalledSkill {
+                                id,
+                                folder,
+                                name,
+                                description,
+                                placements: vec![placement],
+                                origin: manifest_match.as_ref().map(|m| m.origin.clone()),
+                                installed_at: manifest_match.as_ref().map(|m| m.installed_at),
+                            },
+                        );
+                    }
+                }
+            }
+        }
+
+        let mut skills: Vec<InstalledSkill> = grouped.into_values().collect();
+
+        skills.sort_by(|a, b| {
+            a.name
+                .to_lowercase()
+                .cmp(&b.name.to_lowercase())
+                .then_with(|| a.name.cmp(&b.name))
+                .then_with(|| a.folder.cmp(&b.folder))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+
+        Ok(skills)
+    }
+
+    pub fn read(&self, id: &str) -> Result<InstalledDetail> {
+        let skill = self
+            .list()?
+            .into_iter()
+            .find(|s| s.id == id)
+            .ok_or_else(|| SkillError::NotFound("That skill is not installed.".into()))?;
+
+        let first = skill
+            .placements
+            .first()
+            .ok_or_else(|| SkillError::NotFound("That skill is not installed.".into()))?;
+        let root = Path::new(&first.path);
+        let skill_md_path = root.join("SKILL.md");
+        let bytes = fs::read(&skill_md_path).map_err(|err| {
+            SkillError::Disk(format!(
+                "Could not read '{}': {err}",
+                skill_md_path.display()
+            ))
+        })?;
+        let text = String::from_utf8_lossy(&bytes);
+        let (_, body) = split_frontmatter(&text);
+        let readme = body.to_owned();
+
+        let files = collect_skill_files(root)?;
+
+        Ok(InstalledDetail {
+            skill,
+            readme,
+            files,
+        })
+    }
+
+    pub fn install(
+        &self,
+        origin: &SkillRef,
+        package: &SkillPackage,
+        replace: bool,
+    ) -> Result<InstalledSkill> {
+        let skill_md_bytes = validate_package(package)?;
+        let text = String::from_utf8_lossy(skill_md_bytes);
+        let (front, _) = split_frontmatter(&text);
+        // A skill at the root of a repository has "." for a slug, so use the repository's name.
+        let repo = origin.source.split('#').next().unwrap_or_default();
+        let slug = if origin.slug == "." {
+            repo
+        } else {
+            &origin.slug
+        };
+        let folder = folder_name(front.name.as_deref(), slug)?;
+        let pkg_hash = package_content_hash(package);
+
+        let settings = self.settings();
+        let mut manifest = read_manifest(&self.data);
+
+        let mut plans = Vec::with_capacity(settings.install_to.len());
+        let mut planned_dirs = HashSet::new();
+        let mut conflicts = Vec::new();
+        for &agent in settings.install_to.iter().flat_map(|tool| tool.folders()) {
+            let agent_dir = self.agent_dir(agent);
+            check_agent_dir(&agent_dir)?;
+            // Two tools can share a folder, and people link one skills folder to another.
+            // Install there once.
+            if !planned_dirs.insert(fs::canonicalize(&agent_dir).unwrap_or(agent_dir.clone())) {
+                continue;
+            }
+            let dest = safe_child_path(&agent_dir, &folder)?;
+            let existing = inspect_destination(&dest)?;
+
+            let action = match existing {
+                None => PlannedAction::Write(None),
+                Some(kind) => {
+                    let dest_hash = dir_content_hash(&dest);
+                    if dest_hash.as_deref() == Some(pkg_hash.as_str()) {
+                        PlannedAction::KeepExisting
+                    } else {
+                        let dest_str = dest.to_string_lossy().into_owned();
+                        let entry = manifest.entries.get(&dest_str);
+                        let is_our_origin = kind == ExistingKind::Directory
+                            && entry.is_some_and(|e| e.origin == *origin);
+                        let same_origin_unedited = is_our_origin
+                            && entry.is_some_and(|e| {
+                                dest_hash.as_deref() == Some(e.content_hash.as_str())
+                            });
+
+                        if same_origin_unedited && !package.complete {
+                            // What is there may be complete, so it is worth more than this copy.
+                            continue;
+                        }
+                        if !same_origin_unedited && !replace {
+                            conflicts.push((dest.clone(), kind, is_our_origin));
+                        }
+                        PlannedAction::Write(Some(kind))
+                    }
+                }
+            };
+
+            plans.push(InstallPlan {
+                agent_dir,
+                dest,
+                action,
+            });
+        }
+
+        if !conflicts.is_empty() {
+            return Err(SkillError::Conflict(conflict_message(
+                &folder, &conflicts, &plans,
+            )));
+        }
+
+        let mut staged = Vec::with_capacity(plans.len());
+        let mut created_dirs = Vec::new();
+        for plan in plans {
+            match plan.action {
+                PlannedAction::KeepExisting => staged.push((plan, StagedAction::KeepExisting)),
+                PlannedAction::Write(existing) => {
+                    let existed_before = plan.agent_dir.exists();
+                    match stage_package(&plan.agent_dir, package) {
+                        Ok(temp_dir) => {
+                            if !existed_before {
+                                created_dirs.push(plan.agent_dir.clone());
+                            }
+                            staged.push((plan, StagedAction::Swap { existing, temp_dir }));
+                        }
+                        Err(err) => {
+                            drop(staged);
+                            for dir in created_dirs.iter().rev() {
+                                let _ = fs::remove_dir(dir);
+                            }
+                            return Err(err);
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut swapped: Vec<SwappedDestination> = Vec::new();
+        let mut installed_dests: Vec<PathBuf> = Vec::with_capacity(staged.len());
+        let mut staged = staged.into_iter();
+        while let Some((plan, action)) = staged.next() {
+            match action {
+                StagedAction::KeepExisting => installed_dests.push(plan.dest),
+                StagedAction::Swap { existing, temp_dir } => {
+                    match swap_into_place(&plan.dest, existing, temp_dir, self.trash.as_ref()) {
+                        Ok(done) => {
+                            installed_dests.push(done.dest.clone());
+                            swapped.push(done);
+                        }
+                        Err(err) => {
+                            // Temporary folders still waiting would keep the new folders from going.
+                            drop(staged);
+                            rollback_swapped(&swapped, self.trash.as_ref());
+                            for dir in created_dirs.iter().rev() {
+                                let _ = fs::remove_dir(dir);
+                            }
+                            return Err(err);
+                        }
+                    }
+                }
+            }
+        }
+
+        let installed_at = unix_seconds();
+        for dest in &installed_dests {
+            let key = dest.to_string_lossy().into_owned();
+            manifest.entries.insert(
+                key,
+                ManifestEntry {
+                    origin: origin.clone(),
+                    installed_at,
+                    skill_md_hash: sha256_hex(skill_md_bytes),
+                    content_hash: pkg_hash.clone(),
+                },
+            );
+        }
+
+        if let Err(err) = write_manifest(&self.data, &manifest) {
+            rollback_swapped(&swapped, self.trash.as_ref());
+            for dir in created_dirs.iter().rev() {
+                let _ = fs::remove_dir(dir);
+            }
+            return Err(err);
+        }
+
+        let id = skill_id(&folder, skill_md_bytes);
+        let skills = self.list()?;
+        let installed = skills
+            .iter()
+            .find(|skill| skill.id == id)
+            // Every copy was already there and better than this download.
+            .or_else(|| {
+                skills
+                    .iter()
+                    .find(|skill| skill.origin.as_ref() == Some(origin))
+            });
+        installed.cloned().ok_or_else(|| {
+            SkillError::Disk(format!(
+                "{folder} was removed while it was being installed."
+            ))
+        })
+    }
+
+    pub fn remove(&self, id: &str) -> Result<()> {
+        let skill = self
+            .list()?
+            .into_iter()
+            .find(|s| s.id == id)
+            .ok_or_else(|| SkillError::NotFound("That skill is not installed.".into()))?;
+
+        let mut links = Vec::new();
+        let mut dirs = Vec::new();
+
+        for placement in &skill.placements {
+            let path = PathBuf::from(&placement.path);
+            let agent_dir = self.agent_dir(placement.agent);
+            verify_direct_child(&agent_dir, &path)?;
+
+            let meta = fs::symlink_metadata(&path).map_err(|err| {
+                SkillError::Disk(format!("Could not inspect '{}': {err}", path.display()))
+            })?;
+            if meta.file_type().is_symlink() {
+                links.push(path);
+            } else {
+                dirs.push(path);
+            }
+        }
+
+        let mut removed_paths = Vec::new();
+
+        // Two placements can be the same folder seen through a linked skills folder,
+        // so one may already be gone when its turn comes.
+        for path in links {
+            if let Err(err) = fs::remove_file(&path)
+                && err.kind() != ErrorKind::NotFound
+            {
+                self.prune_manifest(&removed_paths);
+                return Err(SkillError::Disk(format!(
+                    "Could not unlink '{}': {err}",
+                    path.display()
+                )));
+            }
+            removed_paths.push(path);
+        }
+
+        for path in dirs {
+            if inspect_destination(&path)?.is_some()
+                && let Err(err) = self.trash.trash(&path)
+            {
+                self.prune_manifest(&removed_paths);
+                return Err(err);
+            }
+            removed_paths.push(path);
+        }
+
+        let mut manifest = read_manifest(&self.data);
+        for path in &removed_paths {
+            manifest
+                .entries
+                .remove(&path.to_string_lossy().into_owned());
+        }
+        write_manifest(&self.data, &manifest)
+    }
+
+    fn prune_manifest(&self, removed: &[PathBuf]) {
+        if removed.is_empty() {
+            return;
+        }
+        let mut manifest = read_manifest(&self.data);
+        for path in removed {
+            manifest
+                .entries
+                .remove(&path.to_string_lossy().into_owned());
+        }
+        let _ = write_manifest(&self.data, &manifest);
+    }
+
+    fn cleanup_temp_dirs(&self) {
+        let now = SystemTime::now();
+        for agent in AGENTS {
+            let dir = self.agent_dir(agent);
+            let Ok(entries) = fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                if !entry
+                    .file_name()
+                    .to_str()
+                    .is_some_and(|name| name.starts_with(TEMP_PREFIX))
+                {
+                    continue;
+                }
+                let path = entry.path();
+                let Ok(meta) = fs::symlink_metadata(&path) else {
+                    continue;
+                };
+                if meta.file_type().is_symlink() || !meta.is_dir() {
+                    continue;
+                }
+                let Ok(modified) = meta.modified() else {
+                    continue;
+                };
+                let Ok(age) = now.duration_since(modified) else {
+                    continue;
+                };
+                if age > STALE_TEMP_AGE {
+                    let _ = fs::remove_dir_all(&path);
+                }
+            }
+        }
+    }
+
+    fn agent_dir(&self, agent: Agent) -> PathBuf {
+        match agent {
+            Agent::Claude => self.home.join(".claude").join("skills"),
+            Agent::Codex => self.home.join(".codex").join("skills"),
+            Agent::Antigravity => self.home.join(".gemini/config/skills"),
+            Agent::Shared => self.home.join(".agents").join("skills"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ExistingKind {
+    Symlink,
+    Directory,
+    Other,
+}
+
+enum PlannedAction {
+    KeepExisting,
+    Write(Option<ExistingKind>),
+}
+
+enum StagedAction {
+    KeepExisting,
+    Swap {
+        existing: Option<ExistingKind>,
+        temp_dir: TempDir,
+    },
+}
+
+struct InstallPlan {
+    agent_dir: PathBuf,
+    dest: PathBuf,
+    action: PlannedAction,
+}
+
+enum ReplacedItem {
+    None,
+    Symlink(PathBuf),
+    Trashed,
+}
+
+struct SwappedDestination {
+    dest: PathBuf,
+    replaced: ReplacedItem,
+}
+
+fn check_agent_dir(agent_dir: &Path) -> Result<()> {
+    if let Ok(meta) = fs::symlink_metadata(agent_dir)
+        && meta.file_type().is_symlink()
+        && fs::metadata(agent_dir).is_err()
+    {
+        return Err(SkillError::Disk(format!(
+            "{} is a link to a folder that does not exist.",
+            agent_dir.display()
+        )));
+    }
+    Ok(())
+}
+
+/// Says what replacing would do to each folder in `conflicts`: where it is, what it is,
+/// and whether it came from the same source as the download.
+fn conflict_message(
+    folder: &str,
+    conflicts: &[(PathBuf, ExistingKind, bool)],
+    plans: &[InstallPlan],
+) -> String {
+    let real = |path: &Path| fs::canonicalize(path).ok();
+    let mut messages: Vec<String> = Vec::new();
+    for (dest, kind, is_our_origin) in conflicts {
+        let message = match kind {
+            ExistingKind::Symlink => {
+                let target = real(dest)
+                    .or_else(|| fs::read_link(dest).ok())
+                    .unwrap_or_default();
+                let is_original = |path: &Path| path != dest && real(path) == Some(target.clone());
+                if conflicts.iter().any(|(path, ..)| is_original(path)) {
+                    // The message about the original covers both.
+                    continue;
+                }
+                let target_name = target.display();
+                if plans.iter().any(|plan| is_original(&plan.dest)) {
+                    format!(
+                        "{folder} is a link to {target_name}. Both are replaced, and the original moves to the Trash."
+                    )
+                } else {
+                    format!(
+                        "{folder} is a link to {target_name}. Only the link is replaced. The original files stay where they are."
+                    )
+                }
+            }
+            ExistingKind::Directory if *is_our_origin => format!(
+                "You changed files in {folder} after installing it. Your version will move to the Trash."
+            ),
+            ExistingKind::Directory | ExistingKind::Other => format!(
+                "You already have a different skill in a folder named {folder}. It will move to the Trash."
+            ),
+        };
+        if !messages.contains(&message) {
+            messages.push(message);
+        }
+    }
+    messages.join(" ")
+}
+
+fn inspect_destination(dest: &Path) -> Result<Option<ExistingKind>> {
+    match fs::symlink_metadata(dest) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                Ok(Some(ExistingKind::Symlink))
+            } else if meta.is_dir() {
+                Ok(Some(ExistingKind::Directory))
+            } else {
+                Ok(Some(ExistingKind::Other))
+            }
+        }
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(SkillError::Disk(format!(
+            "Could not check '{}': {err}",
+            dest.display()
+        ))),
+    }
+}
+
+fn stage_package(agent_dir: &Path, package: &SkillPackage) -> Result<TempDir> {
+    fs::create_dir_all(agent_dir).map_err(|err| {
+        SkillError::Disk(format!(
+            "Could not create skills folder '{}': {err}",
+            agent_dir.display()
+        ))
+    })?;
+
+    let temp_dir = tempfile::Builder::new()
+        .prefix(TEMP_PREFIX)
+        .tempdir_in(agent_dir)
+        .map_err(|err| {
+            SkillError::Disk(format!(
+                "Could not create temporary folder in '{}': {err}",
+                agent_dir.display()
+            ))
+        })?;
+
+    set_mode(temp_dir.path(), 0o755)?;
+
+    for file in &package.files {
+        let target = temp_dir.path().join(&file.path);
+        if let Some(parent) = target.parent() {
+            fs::create_dir_all(parent).map_err(|err| {
+                SkillError::Disk(format!(
+                    "Could not create folder for '{}': {err}",
+                    file.path
+                ))
+            })?;
+        }
+        fs::write(&target, &file.bytes)
+            .map_err(|err| SkillError::Disk(format!("Could not write '{}': {err}", file.path)))?;
+        let mode = if file.executable { 0o755 } else { 0o644 };
+        set_mode(&target, mode)?;
+    }
+
+    Ok(temp_dir)
+}
+
+fn swap_into_place(
+    dest: &Path,
+    existing: Option<ExistingKind>,
+    temp_dir: TempDir,
+    trash: &dyn Trasher,
+) -> Result<SwappedDestination> {
+    let replaced = match existing {
+        None => ReplacedItem::None,
+        Some(ExistingKind::Symlink) => {
+            let link_target = fs::read_link(dest).map_err(|err| {
+                SkillError::Disk(format!(
+                    "Could not read symlink '{}': {err}",
+                    dest.display()
+                ))
+            })?;
+            fs::remove_file(dest).map_err(|err| {
+                SkillError::Disk(format!(
+                    "Could not remove symlink '{}': {err}",
+                    dest.display()
+                ))
+            })?;
+            ReplacedItem::Symlink(link_target)
+        }
+        Some(ExistingKind::Directory | ExistingKind::Other) => {
+            trash.trash(dest)?;
+            ReplacedItem::Trashed
+        }
+    };
+
+    let staging_path = temp_dir.path().to_path_buf();
+    if let Err(err) = fs::rename(&staging_path, dest) {
+        drop(temp_dir);
+        let restored = restore_replaced(dest, &replaced, trash);
+        let note = match (&replaced, restored) {
+            (ReplacedItem::None, _) => String::new(),
+            (_, Ok(())) => " The previous skill was put back.".into(),
+            (ReplacedItem::Trashed, Err(_)) => {
+                " The previous skill could not be put back automatically and is in the Trash."
+                    .into()
+            }
+            (ReplacedItem::Symlink(_), Err(_)) => {
+                " The previous symlink could not be restored.".into()
+            }
+        };
+        return Err(SkillError::Disk(format!(
+            "Could not move the new skill into '{}': {err}.{note}",
+            dest.display()
+        )));
+    }
+
+    let _ = temp_dir.keep();
+    Ok(SwappedDestination {
+        dest: dest.to_path_buf(),
+        replaced,
+    })
+}
+
+fn rollback_swapped(swapped: &[SwappedDestination], trash: &dyn Trasher) {
+    for item in swapped.iter().rev() {
+        let _ = fs::remove_dir_all(&item.dest);
+        let _ = restore_replaced(&item.dest, &item.replaced, trash);
+    }
+}
+
+fn restore_replaced(dest: &Path, replaced: &ReplacedItem, trash: &dyn Trasher) -> Result<()> {
+    match replaced {
+        ReplacedItem::None => Ok(()),
+        ReplacedItem::Symlink(target) => create_symlink(target, dest),
+        ReplacedItem::Trashed => trash.restore(dest),
+    }
+}
+
+#[cfg(unix)]
+fn create_symlink(target: &Path, link: &Path) -> Result<()> {
+    std::os::unix::fs::symlink(target, link).map_err(|err| {
+        SkillError::Disk(format!(
+            "Could not restore symlink '{}': {err}",
+            link.display()
+        ))
+    })
+}
+
+#[cfg(not(unix))]
+fn create_symlink(_target: &Path, link: &Path) -> Result<()> {
+    Err(SkillError::Disk(format!(
+        "Could not restore symlink '{}'.",
+        link.display()
+    )))
+}
+
+#[cfg(unix)]
+fn set_mode(path: &Path, mode: u32) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(path, fs::Permissions::from_mode(mode)).map_err(|err| {
+        SkillError::Disk(format!(
+            "Could not set permissions on '{}': {err}",
+            path.display()
+        ))
+    })
+}
+
+#[cfg(not(unix))]
+fn set_mode(_path: &Path, _mode: u32) -> Result<()> {
+    Ok(())
+}
+
+#[cfg(unix)]
+fn is_executable(meta: &fs::Metadata) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    meta.permissions().mode() & 0o111 != 0
+}
+
+#[cfg(not(unix))]
+fn is_executable(_meta: &fs::Metadata) -> bool {
+    false
+}
+
+fn collect_skill_files(root: &Path) -> Result<Vec<FileInfo>> {
+    let mut files = Vec::new();
+    walk_dir_files(root, "", &mut files)?;
+    files.sort_by(|a, b| {
+        let a_root = a.path == "SKILL.md";
+        let b_root = b.path == "SKILL.md";
+        b_root.cmp(&a_root).then_with(|| a.path.cmp(&b.path))
+    });
+    Ok(files)
+}
+
+fn walk_dir_files(dir: &Path, prefix: &str, out: &mut Vec<FileInfo>) -> Result<()> {
+    if out.len() >= MAX_FILES {
+        return Ok(());
+    }
+
+    let entries = fs::read_dir(dir).map_err(|err| {
+        SkillError::Disk(format!("Could not read folder '{}': {err}", dir.display()))
+    })?;
+
+    let mut child_files = Vec::new();
+    let mut child_dirs = Vec::new();
+
+    for entry in entries.flatten() {
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if file_type.is_symlink() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let rel = if prefix.is_empty() {
+            name
+        } else {
+            format!("{prefix}/{name}")
+        };
+        if file_type.is_file() {
+            child_files.push((rel, entry.path()));
+        } else if file_type.is_dir() {
+            child_dirs.push((rel, entry.path()));
+        }
+    }
+
+    child_files.sort_by(|a, b| {
+        let a_root = a.0 == "SKILL.md";
+        let b_root = b.0 == "SKILL.md";
+        b_root.cmp(&a_root).then_with(|| a.0.cmp(&b.0))
+    });
+    child_dirs.sort_by(|a, b| a.0.cmp(&b.0));
+
+    for (rel, path) in child_files {
+        if out.len() >= MAX_FILES {
+            return Ok(());
+        }
+        if let Ok(meta) = fs::symlink_metadata(&path) {
+            out.push(FileInfo {
+                path: rel,
+                size: Some(meta.len()),
+                executable: is_executable(&meta),
+            });
+        }
+    }
+
+    for (rel, path) in child_dirs {
+        if out.len() >= MAX_FILES {
+            return Ok(());
+        }
+        let _ = walk_dir_files(&path, &rel, out);
+    }
+
+    Ok(())
+}

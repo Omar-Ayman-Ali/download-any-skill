@@ -1,0 +1,120 @@
+# How Skill App works
+
+A calm desktop app to search public agent skills, install one with a single click, and see every skill you
+have. This page explains the choices behind it.
+
+## Where the skills come from
+
+Probed live on 2026-12-31.
+
+| Source | Size | Used for | Notes |
+| --- | --- | --- | --- |
+| skills.sh | about 1.45M | search, popular list, security audits | No key. At most 200 results per search. No descriptions in results. |
+| ClawHub | about 67k | search, download | No key. Complete zip downloads. |
+| Any GitHub link | everything public | paste `owner/repo` or a URL | Covers skills no directory lists. |
+
+SkillsMP claims about 4M, counting copies, but blocks non-browser clients, so it is not used.
+
+Facts that shape the design:
+
+1. **The skills.sh download leaves out binary files.** `anthropics/skills/canvas-design` comes back
+   with 29 of 83 files; all 54 fonts are missing. Files must come from GitHub. The skills.sh copy is a
+   last resort, and the app must say so when it is used.
+2. **A skill's id is not its folder name.** `vercel-react-best-practices` lives in a folder with another
+   name. Find the folder by matching the git blob hash of `SKILL.md`, then folder name, then the
+   frontmatter `name`.
+3. **Some popular skills are not on GitHub.** `open.feishu.cn/lark-event` is served from
+   `https://<host>/.well-known/skills/index.json`.
+4. **GitHub's API allows 60 calls an hour without a key.** Use one tree call per repo, cached, and take
+   file contents from `raw.githubusercontent.com`. When limited, fall back to a sparse `git clone`.
+5. **People already have skills, many of them symlinks.** Removing one must remove only the link.
+
+## Shape
+
+```
+crates/skill-types      shared types
+crates/skill-registry   network only: search, detail, fetch
+crates/skill-library    disk only: list, install, remove
+src-tauri               thin commands joining the two
+src/                    React UI
+  lib, styles, ui       contract, tokens, primitives
+  shell, discover       sidebar, home, search
+  library, detail, settings
+```
+
+The network crate never touches the disk and the disk crate never touches the network. They meet at
+`SkillPackage`, a list of files in memory.
+
+## Screens
+
+- **Discover**: greeting and one large search box, then 20 categories in four groups, then popular
+  skills. Typing turns it into results.
+- **A category**: its topics as a row of choices, and the skills for the chosen topic. The directories have
+  no categories of their own, so a topic is a search with words that were checked to give good results.
+  All of them are in `src/discover/categories.ts`. Each opens with one search, never several.
+- **Skill**: rendered `SKILL.md`, file list, audit results, source link, Install. The name and Install stay
+  at the top while reading.
+- **My skills**: everything installed, filter with a count per tool, open, remove.
+- **Settings**: which tools to install for (Claude Code by default), theme.
+
+The look is close to Claude's: warm paper, serif headings, a clay accent and a quiet sidebar, in light and
+dark. The name and mark are its own, and it does not use Claude's logo or fonts.
+
+## Search speed
+
+A directory takes 0.5 to 2 s to answer, sometimes 6 s. So results come in stages:
+
+1. Up to four skills the app has already seen, matched by name, as soon as typing pauses.
+2. What the first directory finds.
+3. The rest. Rows that have been on screen for half a second stay where they are.
+
+- The popular list takes 3 to 8 s, so it is kept in the web view's storage for the next start and refreshed
+  in the background.
+- skills.sh turns away clients that ask too often. Do not send extra requests to gain speed. A request goes
+  on when its page is left, and coming back joins it. An answer with a directory missing is kept too, and
+  only Retry asks again.
+- Ask skills.sh for 200 results. Asking for 50 is a little faster but ranks them worse.
+- No HTTP/2: it sends a skill's files over one connection, which made a large install take twice as long.
+
+## Tools and folders
+
+`Tool` is what a person picks in Settings. `Agent` is a skills folder. `Tool::folders` joins them, and
+`toolFolders` in `src/lib/format.ts` mirrors it.
+
+- Antigravity's app, CLI and IDE all read `~/.gemini/config/skills`
+  ([docs](https://antigravity.google/docs/skills.md)).
+- T3 Code has no folder of its own. It runs Claude Code, Codex or Antigravity, which read theirs, so it
+  installs into all three. It gets no filter or badge in My skills for the same reason.
+
+## Motion
+
+Motion shows what changed: a page opened, a skill arrived, a row left. Nothing moves for decoration or
+while typing.
+
+- Under 300 ms, with the tokens in `tokens.css`. `--shift`, `--press` and `--grow` turn themselves off with
+  reduced motion, so things still fade but nothing moves.
+- CSS does it, unless a position has to be measured. Those cases are in `src/lib/motion.ts`.
+- One thing leads the eye at a time. Opening a category moves its icon from the list into the heading, and
+  Back moves it home, so nothing else there travels far.
+- A choice in a group is marked by a pill that glides to it: the sidebar, topics, tool filters, theme.
+- Something that is already there does not come in again: not when more results arrive, and not on Back.
+- Scrolling stays light. Rows do not fade on hover, and placeholders inside the list do not pulse.
+- On Linux, WebKit and GTK each hold the app near 60 frames a second. `src-tauri/src/frame_rate.rs` lifts
+  both, so it follows the screen.
+
+## Rules for safety
+
+Skills are instructions and scripts from strangers.
+
+- Reject absolute paths, `..`, backslashes, NUL, `.git`, and links inside a package.
+- At most 2,000 files, 25 MB per file, 60 MB in total.
+- Write to a temporary folder beside the destination, then rename. A failed install leaves nothing.
+- Never overwrite a skill silently. A name clash returns a conflict; replacing sends the old one to the Trash.
+- Remove means Trash, never permanent delete. For a symlink, remove the link only.
+- Never run anything from a skill. Render Markdown without raw HTML or remote images.
+- Show audit results, the tools a skill pre-approves, and whether it has hooks. Only a `critical` result, or
+  audits that could not be checked, adds a confirmation, so normal installs stay one click.
+
+## Not in this version
+
+Updating installed skills, publishing skills, accounts, and skills that arrive inside Claude plugins.
