@@ -215,6 +215,12 @@ export function SkillPage({ skill }: { skill: SkillRef }) {
                         })}
                       </ul>
                     )}
+                    {data.auditsOutdated && (
+                      <p className="detail-warn-line" role="note">
+                        <AlertTriangle size={15} aria-hidden />
+                        <span>These ratings may be for an older version of this skill, or for other files.</span>
+                      </p>
+                    )}
                     {scriptCount > 0 && (
                       <p className="detail-scripts-note">
                         {scriptCount === 1

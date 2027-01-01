@@ -1,7 +1,7 @@
 {
   "name": "download-any-skill",
   "private": true,
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Find agent skills and install them with one click.",
   "license": "MIT",
   "repository": "github:Omar-Ayman-Ali/download-any-skill",

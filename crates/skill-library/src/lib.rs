@@ -7,15 +7,15 @@ mod validate;
 mod tests;
 
 use std::collections::{BTreeMap, HashSet};
-use std::fs;
+use std::fs::{self, TryLockError};
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use skill_types::{
     Agent, AgentFolder, FileInfo, InstalledDetail, InstalledSkill, Placement, Result, Settings,
-    SkillError, SkillPackage, SkillRef, split_frontmatter,
+    SkillError, SkillPackage, SkillRef, Tool, split_frontmatter,
 };
 use tempfile::TempDir;
 
@@ -24,7 +24,7 @@ use crate::store::{
     read_settings, sha256_hex, skill_id, unix_seconds, write_manifest, write_settings,
 };
 use crate::validate::{
-    MAX_FILES, folder_name, safe_child_path, validate_package, verify_direct_child,
+    MAX_FILES, folder_name, safe_child_path, shown, validate_package, verify_direct_child,
 };
 
 const AGENTS: [Agent; 4] = [
@@ -37,6 +37,7 @@ const TEMP_PREFIX: &str = ".download-any-skill-tmp-";
 /// The skill being replaced waits next to its place under this name. It belongs to the user, so
 /// it is never deleted.
 const ASIDE_PREFIX: &str = ".download-any-skill-old-";
+const LOCK_PATIENCE: Duration = Duration::from_secs(20);
 const STALE_TEMP_AGE: Duration = Duration::from_secs(60 * 60);
 
 pub struct Library {
@@ -231,7 +232,23 @@ impl Library {
         package: &SkillPackage,
         replace: bool,
     ) -> Result<InstalledSkill> {
-        let _lock = self.lock();
+        self.install_for(&self.settings().install_to, origin, package, replace)
+    }
+
+    pub fn install_for(
+        &self,
+        tools: &[Tool],
+        origin: &SkillRef,
+        package: &SkillPackage,
+        replace: bool,
+    ) -> Result<InstalledSkill> {
+        if tools.is_empty() {
+            return Err(SkillError::Other(
+                "Choose at least one folder to install skills into.".into(),
+            ));
+        }
+        let _lock = self.lock(LOCK_PATIENCE)?;
+        let package = &without_plugin(package);
         let skill_md_bytes = validate_package(package)?;
         let text = String::from_utf8_lossy(skill_md_bytes);
         let (front, _) = split_frontmatter(&text);
@@ -245,13 +262,12 @@ impl Library {
         let folder = folder_name(front.name.as_deref(), slug)?;
         let pkg_hash = package_content_hash(package);
 
-        let settings = self.settings();
         let mut manifest = read_manifest(&self.data);
 
-        let mut plans = Vec::with_capacity(settings.install_to.len());
+        let mut plans = Vec::with_capacity(tools.len());
         let mut planned_dirs = HashSet::new();
         let mut conflicts = Vec::new();
-        for &agent in settings.install_to.iter().flat_map(|tool| tool.folders()) {
+        for &agent in tools.iter().flat_map(|tool| tool.folders()) {
             let agent_dir = self.agent_dir(agent);
             check_agent_dir(&agent_dir)?;
             // Two tools can share a folder, and people link one skills folder to another.
@@ -405,7 +421,7 @@ impl Library {
     }
 
     pub fn remove(&self, id: &str) -> Result<()> {
-        let _lock = self.lock();
+        let _lock = self.lock(LOCK_PATIENCE)?;
         let skill = self
             .list()?
             .into_iter()
@@ -479,18 +495,37 @@ impl Library {
         let _ = write_manifest(&self.data, &manifest);
     }
 
-    /// Keeps a second copy of the app from touching skills while this one does, until the file is
+    /// Keeps other copies of the app from touching skills while this one does, until the file is
     /// dropped. Some disks cannot lock files, and that is no reason to stop working.
-    fn lock(&self) -> Option<fs::File> {
-        fs::create_dir_all(&self.data).ok()?;
-        let file = fs::File::create(self.data.join("lock")).ok()?;
-        file.lock().ok()?;
-        Some(file)
+    fn lock(&self, patience: Duration) -> Result<Option<fs::File>> {
+        let file =
+            fs::create_dir_all(&self.data).and_then(|()| fs::File::create(self.data.join("lock")));
+        let Ok(file) = file else {
+            return Ok(None);
+        };
+        let started = Instant::now();
+        loop {
+            match file.try_lock() {
+                Ok(()) => return Ok(Some(file)),
+                Err(TryLockError::Error(_)) => return Ok(None),
+                Err(TryLockError::WouldBlock) if started.elapsed() < patience => {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                Err(TryLockError::WouldBlock) => {
+                    return Err(SkillError::Disk(
+                        "Another copy of the app is busy with your skills. Try again in a moment."
+                            .into(),
+                    ));
+                }
+            }
+        }
     }
 
     fn clean_up_after_a_crash(&self) {
-        // What a running install put aside is not left over.
-        let _lock = self.lock();
+        // What a running install put aside is not left over. The next start can look again.
+        let Ok(_lock) = self.lock(Duration::ZERO) else {
+            return;
+        };
         let now = SystemTime::now();
         for agent in AGENTS {
             let dir = self.agent_dir(agent);
@@ -832,6 +867,24 @@ fn inspect_destination(dest: &Path) -> Result<Option<ExistingKind>> {
     }
 }
 
+/// Claude Code loads a skill's folder as a plugin when it has one of these in it, and runs the
+/// hooks that come with it. People and agents asked for a skill, so that part stays out.
+fn without_plugin(package: &SkillPackage) -> SkillPackage {
+    let is_plugin = |path: &str| {
+        path.split('/')
+            .any(|part| part.to_lowercase() == ".claude-plugin")
+    };
+    SkillPackage {
+        files: package
+            .files
+            .iter()
+            .filter(|file| !is_plugin(&file.path))
+            .cloned()
+            .collect(),
+        complete: package.complete,
+    }
+}
+
 fn stage_package(agent_dir: &Path, package: &SkillPackage) -> Result<TempDir> {
     fs::create_dir_all(agent_dir).map_err(|err| {
         SkillError::Disk(format!(
@@ -858,7 +911,7 @@ fn stage_package(agent_dir: &Path, package: &SkillPackage) -> Result<TempDir> {
             fs::create_dir_all(parent).map_err(|err| {
                 SkillError::Disk(format!(
                     "Could not create folder for '{}': {err}",
-                    file.path
+                    shown(&file.path)
                 ))
             })?;
         }
@@ -866,7 +919,9 @@ fn stage_package(agent_dir: &Path, package: &SkillPackage) -> Result<TempDir> {
         // an earlier one.
         fs::File::create_new(&target)
             .and_then(|mut new| new.write_all(&file.bytes))
-            .map_err(|err| SkillError::Disk(format!("Could not write '{}': {err}", file.path)))?;
+            .map_err(|err| {
+                SkillError::Disk(format!("Could not write '{}': {err}", shown(&file.path)))
+            })?;
         let mode = if file.executable { 0o755 } else { 0o644 };
         set_mode(&target, mode)?;
     }

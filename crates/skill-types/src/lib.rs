@@ -3,7 +3,7 @@
 
 mod frontmatter;
 
-pub use frontmatter::{Frontmatter, split_frontmatter};
+pub use frontmatter::{Frontmatter, UNCLEAR, split_frontmatter};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -62,10 +62,11 @@ pub struct SearchResults {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Risk {
-    Unknown,
     Safe,
     Low,
     Medium,
+    /// Could be anything, so it ranks above every rating that is fine.
+    Unknown,
     High,
     Critical,
 }
@@ -97,6 +98,8 @@ pub struct SkillDetail {
     pub files: Vec<FileInfo>,
     /// Empty when nobody has audited the skill. `None` when that could not be checked.
     pub audits: Option<Vec<Audit>>,
+    /// The audits may be about other files than these, such as an older version.
+    pub audits_outdated: bool,
     /// Tools the skill lets an agent use without asking.
     pub allowed_tools: Option<String>,
     /// The skill runs its own commands on agent events.

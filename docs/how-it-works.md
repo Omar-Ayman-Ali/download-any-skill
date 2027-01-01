@@ -35,6 +35,7 @@ Facts that shape the design:
 crates/skill-types      shared types
 crates/skill-registry   network only: search, detail, fetch
 crates/skill-library    disk only: list, install, remove
+crates/skill-mcp        the same for agents, over MCP
 src-tauri               thin commands joining the two
 src/                    React UI
   lib, styles, ui       contract, tokens, primitives
@@ -85,6 +86,33 @@ A directory takes 0.5 to 2 s to answer, sometimes 6 s. So results come in stages
 - T3 Code has no folder of its own. It runs Claude Code, Codex or Antigravity, which read theirs, so it
   installs into all three. It gets no filter or badge in My skills for the same reason.
 
+## For agents
+
+`download-any-skill mcp` starts an MCP server on stdin and stdout instead of a window. It is the same program, so
+every download includes it, and it uses the same settings and the same lock as an open window. The window shows
+what an agent installed when it gets the focus.
+
+- Four tools: search, read, install, list. It cannot remove a skill, or replace one that someone made or changed.
+  Those need a person, and the app has them.
+- What a skill says is a stranger's text in front of an agent, so every answer with such text says so. Names and
+  descriptions are cut to one line of a sane length, without invisible characters. File names in error messages
+  are, too. In a skill's list of files they are spelled out instead, like `\u{200b}`, so no two look the same.
+- An agent can only name skills that came up in its search. That one rule ends a whole family of tricks: other
+  capitals, old repository names, paths, and addresses that a skill's text asks it to open. A text can still ask
+  an agent to search for a certain repository, so everything below has to hold for any skill.
+- `read_skill` shows the files that would be installed, not what a directory shows of them. A website can answer
+  differently each time, so the server remembers what was read and says when something else would be installed.
+- Nobody sees the Safety section when an agent installs, so the rules are stricter than in the window. Critical
+  and unchecked skills are refused. For everything else that a person should know, the first call answers with all
+  reasons, and the second call has to repeat them in `confirm` with a code. An agent that asks before it calls a
+  tool then shows the person the reasons themselves. The code is made from the files, the reasons and a secret of
+  this process, so a yes cannot be used for anything else, and no text can contain it.
+- The reasons are in the app's own words only, even the names of tools. Otherwise a skill could write into the one
+  place that a person reads.
+- Some agents start servers without the user's own environment. Where `XDG_DATA_HOME` is set, pass it on, or the
+  server keeps its own settings and list.
+- An installed skill is often needed right away, so the answer says where its `SKILL.md` is.
+
 ## Motion
 
 Motion shows what changed: a page opened, a skill arrived, a row left. Nothing moves for decoration or
@@ -116,6 +144,23 @@ Skills are instructions and scripts from strangers.
   is put back at the next start.
 - Remove means Trash, never permanent delete. For a symlink, remove the link only.
 - Never run anything from a skill. Render Markdown without raw HTML or remote images.
+- A repository gives the same skill for several spellings of its name, and the ratings know just one. So download
+  first, then ask about what came. `fetch_rated` is the only way to get something to install.
+- The audit service sometimes answers that it has nothing while skills.sh shows ratings, even critical ones. Only
+  believe it when the skill's page says the same.
+- Ratings go by name, and anyone can give a folder any name. So `SkillCopy` compares the files with those that
+  skills.sh has of the rated skill, which are the repository's own except for pictures and fonts. About one in six
+  popular skills has changed since skills.sh last looked. That is worth a word, not a refusal. skills.sh does not
+  say which files a rating was made from, so a rating can still be older than its copy.
+- ClawHub warns about skills from skills.sh only in its search results. Remember that until the app closes. Asking
+  it again before an install does not help: it found none of eight popular skills by name.
+- Ratings are always asked for anew. So downloaded files, and what they are compared with, are kept for ten minutes
+  at most.
+- Agents read headers with other YAML parsers. Many real headers are broken by a colon in the description, so
+  those are read as if the text had quotes. When a header is still not plain (tags, merge keys, odd line breaks,
+  more than 16 kB, hooks below a broken value), expect hooks and any tool. Compared with Bun, `yaml` and `js-yaml`
+  on 270,000 made-up headers: no hooks got past. On 879 real skills: none was taken for a bad one. Huge headers
+  are not parsed at all: that takes minutes.
 - Show audit results, the tools a skill pre-approves, and whether it has hooks. Only a `critical` result, or
   audits that could not be checked, adds a confirmation, so normal installs stay one click.
 

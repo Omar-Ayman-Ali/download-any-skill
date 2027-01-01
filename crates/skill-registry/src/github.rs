@@ -9,12 +9,14 @@ use tokio::process::Command;
 
 use crate::http::{
     Endpoints, HttpClient, MAX_FILE_BYTES, MAX_JSON_BYTES, MAX_TOTAL_BYTES, SingleFlight,
-    TREE_TIMEOUT, check_limits, download_files, encode_path, git_blob_sha1, is_skill_md_path,
+    TREE_TIMEOUT, check_limits, download_files, encode_path, is_skill_md_path,
     normalize_root_skill_md, normalize_skill_name, percent_encode, split_owner_repo,
     validate_git_ref, validate_github_folder_path, validate_github_owner, validate_github_repo,
 };
 
-const TREE_TTL: Duration = Duration::from_secs(10 * 60);
+use crate::skills_sh::SkillCopy;
+
+pub(crate) const TREE_TTL: Duration = Duration::from_secs(10 * 60);
 const GIT_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_SKILL_MD_SCAN: usize = 300;
 const DOWNLOAD_CONCURRENCY: usize = 16;
@@ -504,6 +506,28 @@ pub(crate) async fn list_skills_in_repo(
         .collect())
 }
 
+/// What a renamed or moved repository is called now. `None` when the name is still right.
+pub(crate) async fn current_name(
+    http: &HttpClient,
+    endpoints: &Endpoints,
+    owner: &str,
+    repo: &str,
+) -> Result<Option<(String, String)>> {
+    let base = endpoints.git_clone_base.trim_end_matches('/');
+    let url = match http.final_url(&format!("{base}/{owner}/{repo}")).await {
+        Ok(url) => url,
+        // The page is gone or private. The files came from somewhere else, so the name stays.
+        Err(SkillError::NotFound(_)) => return Ok(None),
+        Err(err) => return Err(err),
+    };
+    let now = url.path().trim_matches('/').to_owned();
+    let Some((new_owner, new_repo)) = split_owner_repo(&now) else {
+        return Ok(None);
+    };
+    let same = new_owner.eq_ignore_ascii_case(owner) && new_repo.eq_ignore_ascii_case(repo);
+    Ok((!same).then(|| (new_owner.to_owned(), new_repo.to_owned())))
+}
+
 pub(crate) async fn find_skill_folder(
     http: &HttpClient,
     endpoints: &Endpoints,
@@ -511,7 +535,7 @@ pub(crate) async fn find_skill_folder(
     owner: &str,
     repo: &str,
     slug: &str,
-    skills_sh_skill_md: Option<&[u8]>,
+    copy: Option<&SkillCopy>,
 ) -> Result<String> {
     let skill_mds: Vec<&TreeEntry> = tree
         .entries
@@ -519,20 +543,28 @@ pub(crate) async fn find_skill_folder(
         .filter(|e| e.kind == "blob" && is_skill_md_path(&e.path) && !is_ignored_root_path(&e.path))
         .collect();
 
-    // (a) Match git blob SHA-1 of SKILL.md from skills.sh download.
-    if let Some(bytes) = skills_sh_skill_md {
-        let wanted_sha = git_blob_sha1(bytes);
+    // (a) The folder with the SKILL.md that skills.sh has. Best is one where every file is the
+    // same, because only that one is rated.
+    if let Some((copy, wanted_sha)) = copy.and_then(|copy| Some((copy, copy.skill_md()?))) {
         let mut matches: Vec<String> = skill_mds
             .iter()
             .filter(|e| e.sha == wanted_sha)
             .map(|e| parent_folder(&e.path).to_owned())
             .collect();
-        if !matches.is_empty() {
-            matches.sort_by_key(|folder| {
-                let exact = folder_name(folder) == slug;
-                (!exact, folder.len(), folder.clone())
-            });
-            return Ok(matches.remove(0));
+        matches.sort_by_key(|folder| {
+            let exact = folder_name(folder) == slug;
+            (!exact, folder.len(), folder.clone())
+        });
+        let is_rated = |folder: &&String| {
+            select_folder_entries(tree, folder).is_ok_and(|found| {
+                let files = found.files.iter();
+                copy.matches(files.map(|file| (file.rel_path.as_str(), file.sha.as_str())))
+            })
+        };
+        const MAX_COMPARED: usize = 50;
+        let rated = matches.iter().take(MAX_COMPARED).find(is_rated);
+        if let Some(folder) = rated.or(matches.first()) {
+            return Ok(folder.clone());
         }
     }
 
