@@ -31,6 +31,7 @@
     ],
     "category": "DeveloperTool",
     "shortDescription": "Find agent skills and install them with one click",
+    "longDescription": "Searches public agent skills in one place, shows what a skill does, and installs it for Claude Code, Codex, Antigravity and other tools.",
     "license": "MIT",
     "homepage": "https://github.com/Omar-Ayman-Ali/download-any-skill",
     "resources": {
