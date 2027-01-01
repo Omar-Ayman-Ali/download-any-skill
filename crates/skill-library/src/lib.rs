@@ -8,7 +8,7 @@ mod tests;
 
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
-use std::io::ErrorKind;
+use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
@@ -231,6 +231,7 @@ impl Library {
         package: &SkillPackage,
         replace: bool,
     ) -> Result<InstalledSkill> {
+        let _lock = self.lock();
         let skill_md_bytes = validate_package(package)?;
         let text = String::from_utf8_lossy(skill_md_bytes);
         let (front, _) = split_frontmatter(&text);
@@ -255,7 +256,7 @@ impl Library {
             check_agent_dir(&agent_dir)?;
             // Two tools can share a folder, and people link one skills folder to another.
             // Install there once.
-            if !planned_dirs.insert(dunce::canonicalize(&agent_dir).unwrap_or(agent_dir.clone())) {
+            if !planned_dirs.insert(real_place(&agent_dir)) {
                 continue;
             }
             let dest = safe_child_path(&agent_dir, &folder)?;
@@ -404,6 +405,7 @@ impl Library {
     }
 
     pub fn remove(&self, id: &str) -> Result<()> {
+        let _lock = self.lock();
         let skill = self
             .list()?
             .into_iter()
@@ -477,7 +479,18 @@ impl Library {
         let _ = write_manifest(&self.data, &manifest);
     }
 
+    /// Keeps a second copy of the app from touching skills while this one does, until the file is
+    /// dropped. Some disks cannot lock files, and that is no reason to stop working.
+    fn lock(&self) -> Option<fs::File> {
+        fs::create_dir_all(&self.data).ok()?;
+        let file = fs::File::create(self.data.join("lock")).ok()?;
+        file.lock().ok()?;
+        Some(file)
+    }
+
     fn clean_up_after_a_crash(&self) {
+        // What a running install put aside is not left over.
+        let _lock = self.lock();
         let now = SystemTime::now();
         for agent in AGENTS {
             let dir = self.agent_dir(agent);
@@ -515,9 +528,24 @@ impl Library {
             Ok(Some(_)) if meta.file_type().is_symlink() => {
                 remove_link(aside).map_err(|err| SkillError::Disk(err.to_string()))
             }
-            Ok(Some(_)) => self.trash.trash(aside),
+            Ok(Some(_)) => self.trash_visibly(aside, place),
             Err(err) => Err(err),
         };
+    }
+
+    /// Names that start with a dot are hidden in the Trash too, where nobody would find them.
+    fn trash_visibly(&self, aside: &Path, place: &Path) -> Result<()> {
+        let mut visible = place.as_os_str().to_owned();
+        visible.push("-old");
+        while fs::symlink_metadata(&visible).is_ok() {
+            visible.push("-old");
+        }
+        let visible = Path::new(&visible);
+        rename(aside, visible).map_err(|err| SkillError::Disk(err.to_string()))?;
+        self.trash.trash(visible).inspect_err(|_| {
+            // The next start tries again.
+            let _ = rename(visible, aside);
+        })
     }
 
     fn agent_dir(&self, agent: Agent) -> PathBuf {
@@ -571,6 +599,12 @@ impl Swap {
             None => None,
             Some(kind) => {
                 let aside = aside_path(&dest)?;
+                if inspect_destination(&aside)?.is_some() {
+                    return Err(SkillError::Disk(format!(
+                        "An older copy of this skill is still in '{}'. Move it away and try again.",
+                        aside.display()
+                    )));
+                }
                 rename(&dest, &aside).map_err(|err| {
                     SkillError::Disk(format!("Could not replace '{}': {err}", dest.display()))
                 })?;
@@ -626,6 +660,13 @@ impl Swap {
     /// When that fails, everything is as it was before.
     fn trash_old(&self, trash: &dyn Trasher) -> Result<()> {
         self.undo().map_err(SkillError::Disk)?;
+        if !self.temp_dir.path().join("SKILL.md").is_file() {
+            // Undoing had to delete the new skill, so there is nothing to replace the old one with.
+            return Err(SkillError::Disk(format!(
+                "Could not replace '{}', because another program is using it.",
+                self.dest.display()
+            )));
+        }
         trash.trash(&self.dest)?;
         rename(self.temp_dir.path(), &self.dest).map_err(|err| {
             SkillError::Disk(format!(
@@ -675,9 +716,15 @@ fn aside_path(dest: &Path) -> Result<PathBuf> {
 
 /// Virus scanners on Windows hold on to new files for a moment, so there it tries a few times.
 fn rename(from: &Path, to: &Path) -> std::io::Result<()> {
+    const SHARING_VIOLATION: i32 = 32;
+    let is_held = |err: &std::io::Error| {
+        cfg!(windows)
+            && (err.kind() == ErrorKind::PermissionDenied
+                || err.raw_os_error() == Some(SHARING_VIOLATION))
+    };
     for _ in 0..10 {
         match fs::rename(from, to) {
-            Err(err) if cfg!(windows) && err.kind() == ErrorKind::PermissionDenied => {
+            Err(err) if is_held(&err) => {
                 std::thread::sleep(Duration::from_millis(100));
             }
             done => return done,
@@ -696,6 +743,16 @@ fn remove_link(link: &Path) -> std::io::Result<()> {
         }
     }
     fs::remove_file(link)
+}
+
+/// Where a folder really is, with links resolved, also when it does not exist yet.
+fn real_place(path: &Path) -> PathBuf {
+    path.ancestors()
+        .find_map(|existing| {
+            let real = dunce::canonicalize(existing).ok()?;
+            Some(real.join(path.strip_prefix(existing).ok()?))
+        })
+        .unwrap_or_else(|| path.to_path_buf())
 }
 
 fn check_agent_dir(agent_dir: &Path) -> Result<()> {
@@ -805,7 +862,10 @@ fn stage_package(agent_dir: &Path, package: &SkillPackage) -> Result<TempDir> {
                 ))
             })?;
         }
-        fs::write(&target, &file.bytes)
+        // Some disks treat different names as one file, and then a later file must not replace
+        // an earlier one.
+        fs::File::create_new(&target)
+            .and_then(|mut new| new.write_all(&file.bytes))
             .map_err(|err| SkillError::Disk(format!("Could not write '{}': {err}", file.path)))?;
         let mode = if file.executable { 0o755 } else { 0o644 };
         set_mode(&target, mode)?;

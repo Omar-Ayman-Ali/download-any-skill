@@ -99,6 +99,6 @@ Bug reports and small, focused fixes are welcome. Read [CONTRIBUTING.md](./CONTR
 
 ## License
 
-[MIT](./LICENSE). The app includes the Inter and Source Serif 4 fonts and Lucide icons under [their own licenses](./third-party-licenses). The installers carry the licenses of everything built into them.
+[MIT](./LICENSE). The app includes the Inter and Source Serif 4 fonts and Lucide icons under [their own licenses](./third-party-licenses). The installers carry the license texts of the packages built into them.
 
 Download Any Skill is an independent project. It is not made or endorsed by Anthropic, OpenAI, Google, T3 Tools, Vercel or ClawHub. Each skill belongs to its author and has its own license.

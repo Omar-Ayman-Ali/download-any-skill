@@ -108,11 +108,12 @@ Skills are instructions and scripts from strangers.
 - Reject absolute paths, `..`, backslashes, NUL and `.git` inside a package, and on Windows also names that
   it reads as another file. Leave out links, and say that files are missing.
 - At most 2,000 files, 25 MB per file, 60 MB in total.
-- Write to a temporary folder beside the destination, then rename. A failed install leaves no part of a skill.
+- Write to a temporary folder beside the destination, then rename. A broken download leaves no part of a skill.
 - Never overwrite someone's work silently. A different skill with the same name, or one that was changed,
   returns a conflict. A newer copy of an unchanged skill replaces it without a question.
 - Replacing moves the old skill aside, the new one in, and then the old one to the Trash. macOS cannot put
-  things back from the Trash, so every step that can fail comes before it.
+  things back from the Trash, so every move is tried before anything goes there. What a crash leaves aside
+  is put back at the next start.
 - Remove means Trash, never permanent delete. For a symlink, remove the link only.
 - Never run anything from a skill. Render Markdown without raw HTML or remote images.
 - Show audit results, the tools a skill pre-approves, and whether it has hooks. Only a `critical` result, or

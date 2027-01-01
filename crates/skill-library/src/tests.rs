@@ -769,7 +769,81 @@ fn an_old_skill_left_aside_by_a_crash_is_never_lost() {
     assert_eq!(read("gone"), "old");
     assert_eq!(read("there"), "new");
     let trashed = env.trash.trashed_paths();
-    assert_eq!(trashed, [dir.join(".download-any-skill-old-there")]);
+    assert_eq!(trashed, [dir.join("there-old")]);
+    assert!(!dir.join("there-old").exists());
+    assert_no_leftovers(&env);
+
+    // When the Trash fails, it waits for the next start.
+    let aside = dir.join(".download-any-skill-old-there");
+    fs::create_dir_all(&aside).unwrap();
+    fs::write(aside.join("SKILL.md"), "old").unwrap();
+    env.trash.set_fail_on(Some(dir.join("there-old")));
+    Library::with_trasher(env.home.clone(), env.data.clone(), env.trash.clone());
+    assert!(aside.join("SKILL.md").is_file());
+    assert_eq!(read("there"), "new");
+
+    // Until then it is in the way of another replacement, which must not overwrite it.
+    let result = env
+        .lib
+        .install(&origin("there"), &simple_pkg("there", "newer"), true);
+    assert!(result.is_err());
+    assert_eq!(read("there"), "new");
+    assert!(aside.join("SKILL.md").is_file());
+}
+
+#[cfg(unix)]
+#[test]
+fn an_old_skill_is_not_trashed_when_the_new_one_was_lost() {
+    let env = Env::new();
+    let dest = env.agent_dir(Agent::Claude).join("pdf");
+    fs::create_dir_all(&dest).unwrap();
+    fs::write(dest.join("SKILL.md"), "mine").unwrap();
+    let staged =
+        crate::stage_package(&env.agent_dir(Agent::Claude), &simple_pkg("pdf", "new")).unwrap();
+    let staged_path = staged.path().to_path_buf();
+    let kind = Some(crate::ExistingKind::Directory);
+    let swap = crate::Swap::start(dest.clone(), kind, staged).unwrap();
+    // The new skill cannot be moved back out, so undoing deletes it.
+    fs::write(&staged_path, "in the way").unwrap();
+
+    assert!(swap.trash_old(env.trash.as_ref()).is_err());
+    assert_eq!(fs::read_to_string(dest.join("SKILL.md")).unwrap(), "mine");
+    assert!(env.trash.trashed_paths().is_empty());
+}
+
+#[test]
+fn a_second_copy_of_the_app_waits_for_a_running_install() {
+    let env = Env::new();
+    let aside = env
+        .agent_dir(Agent::Claude)
+        .join(".download-any-skill-old-pdf");
+    fs::create_dir_all(&aside).unwrap();
+    let running = env.lib.lock().unwrap();
+    let (home, data, trash) = (env.home.clone(), env.data.clone(), env.trash.clone());
+    let second = std::thread::spawn(move || Library::with_trasher(home, data, trash));
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    assert!(!second.is_finished());
+    assert!(aside.exists());
+    drop(running);
+    second.join().unwrap();
+    assert!(!aside.exists());
+}
+
+#[test]
+fn agents_whose_parent_folder_is_linked_install_once() {
+    let env = Env::new();
+    fs::create_dir_all(env.home.join(".claude")).unwrap();
+    link_folder(env.home.join(".claude"), env.home.join(".codex")).unwrap();
+    env.lib
+        .save_settings(&Settings {
+            install_to: vec![Tool::Claude, Tool::Codex],
+            theme: Theme::System,
+        })
+        .unwrap();
+    env.lib
+        .install(&origin("pdf"), &simple_pkg("pdf", "new"), false)
+        .unwrap();
+    assert!(env.home.join(".claude/skills/pdf/SKILL.md").is_file());
     assert_no_leftovers(&env);
 }
 
