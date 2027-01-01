@@ -9,8 +9,8 @@ use skill_types::{
 use tempfile::TempDir;
 
 use crate::Library;
-use crate::store::{SystemTrash, Trasher};
-use crate::validate::{MAX_FILE_BYTES, MAX_FILES, MAX_TOTAL_BYTES};
+use crate::store::Trasher;
+use crate::validate::{MAX_FILE_BYTES, MAX_FILES, MAX_TOTAL_BYTES, is_windows_name};
 
 struct FakeTrash {
     dir: PathBuf,
@@ -64,12 +64,6 @@ impl Trasher for FakeTrash {
             .push((path.to_path_buf(), dest));
         Ok(())
     }
-
-    fn restore(&self, path: &Path) -> skill_types::Result<()> {
-        let trashed = self.trashed.lock().unwrap();
-        let (_, now) = trashed.iter().rfind(|(from, _)| from == path).unwrap();
-        fs::rename(now, path).map_err(|err| SkillError::Disk(err.to_string()))
-    }
 }
 
 struct Env {
@@ -82,10 +76,15 @@ struct Env {
 
 impl Env {
     fn new() -> Self {
-        let root = TempDir::new().unwrap();
-        let home = root.path().join("home");
-        let data = root.path().join("data");
-        let trash_dir = root.path().join("trash");
+        Self::new_in(TempDir::new().unwrap())
+    }
+
+    fn new_in(root: TempDir) -> Self {
+        // The temporary folder itself is behind a link on macOS and has a short name on Windows.
+        let path = dunce::canonicalize(root.path()).unwrap();
+        let home = path.join("home");
+        let data = path.join("data");
+        let trash_dir = path.join("trash");
         fs::create_dir_all(&home).unwrap();
         fs::create_dir_all(&data).unwrap();
         let trash = Arc::new(FakeTrash::new(trash_dir));
@@ -103,10 +102,18 @@ impl Env {
         match agent {
             Agent::Claude => self.home.join(".claude").join("skills"),
             Agent::Codex => self.home.join(".codex").join("skills"),
-            Agent::Antigravity => self.home.join(".gemini/config/skills"),
+            Agent::Antigravity => self.home.join(".gemini").join("config").join("skills"),
             Agent::Shared => self.home.join(".agents").join("skills"),
         }
     }
+}
+
+/// On Windows this needs developer mode or an administrator.
+fn link_folder(target: impl AsRef<Path>, link: impl AsRef<Path>) -> std::io::Result<()> {
+    #[cfg(unix)]
+    return std::os::unix::fs::symlink(target, link);
+    #[cfg(windows)]
+    return std::os::windows::fs::symlink_dir(target, link);
 }
 
 fn origin(slug: &str) -> SkillRef {
@@ -150,7 +157,7 @@ fn folders_returns_them_all_in_order() {
     assert_eq!(folders[1].agent, Agent::Codex);
     assert!(!folders[1].exists);
     assert_eq!(folders[2].agent, Agent::Antigravity);
-    assert!(folders[2].path.ends_with(".gemini/config/skills"));
+    assert!(Path::new(&folders[2].path).ends_with(".gemini/config/skills"));
     assert!(!folders[2].exists);
     assert_eq!(folders[3].agent, Agent::Shared);
     assert!(!folders[3].exists);
@@ -494,7 +501,7 @@ fn install_sets_executable_bits_and_read_reports_and_skips_inner_symlinks() {
     // Add an internal symlink pointing outside; read() must ignore it.
     let outside = env.home.join("secret.txt");
     fs::write(&outside, b"secret").unwrap();
-    std::os::unix::fs::symlink(&outside, skill_dir.join("link.txt")).unwrap();
+    link_folder(&outside, skill_dir.join("link.txt")).unwrap();
 
     let detail = env.lib.read(&installed.id).unwrap();
     assert_eq!(detail.readme, "# Runner\n");
@@ -645,7 +652,8 @@ fn rollback_when_second_destination_fails() {
     assert!(matches!(err, SkillError::Disk(_)));
     assert!(!env.agent_dir(Agent::Claude).join("pdf").exists());
 
-    // Case 2: swap fails on second destination during replace -> first destination rolled back
+    // Case 2: the second old skill cannot go to the Trash. The first one is there already, so its
+    // replacement stays, and the message says so.
     fs::remove_file(codex_parent.join("skills")).unwrap();
     let codex_pdf = env.agent_dir(Agent::Codex).join("pdf");
     fs::create_dir_all(&codex_pdf).unwrap();
@@ -670,11 +678,25 @@ fn rollback_when_second_destination_fails() {
         .unwrap_err();
     assert!(matches!(err, SkillError::Disk(_)));
 
-    // Claude's old skill must have been restored, and Codex's old skill untouched
-    assert_eq!(
-        fs::read_to_string(claude_pdf.join("SKILL.md")).unwrap(),
-        "---\nname: pdf\n---\nOld claude\n"
+    let message = err.to_string();
+    assert!(
+        message.contains(&format!("{} was already replaced.", claude_pdf.display())),
+        "{message}"
     );
+    let claude_now = fs::read_to_string(claude_pdf.join("SKILL.md")).unwrap();
+    assert!(claude_now.ends_with("New\n"), "{claude_now}");
+    assert_eq!(env.trash.trashed_paths(), std::slice::from_ref(&claude_pdf));
+    let installed = env.lib.list().unwrap();
+    let origin_in = |dir: &Path| {
+        let holds = |skill: &&skill_types::InstalledSkill| {
+            let mut places = skill.placements.iter();
+            places.any(|place| Path::new(&place.path) == dir)
+        };
+        installed.iter().find(holds).unwrap().origin.clone()
+    };
+    assert_eq!(origin_in(&claude_pdf), Some(origin("pdf")));
+    assert_eq!(origin_in(&codex_pdf), None);
+    assert_no_leftovers(&env);
     assert_eq!(
         fs::read_to_string(codex_pdf.join("SKILL.md")).unwrap(),
         "---\nname: pdf\n---\nOld codex\n"
@@ -690,9 +712,178 @@ fn rollback_when_second_destination_fails() {
         .unwrap_err();
     assert!(matches!(err, SkillError::Disk(_)));
     assert!(!claude_pdf.exists());
+    assert_no_leftovers(&env);
+}
+
+/// Nothing temporary is left in any skills folder.
+fn assert_no_leftovers(env: &Env) {
+    for agent in crate::AGENTS {
+        let Ok(entries) = fs::read_dir(env.agent_dir(agent)) else {
+            continue;
+        };
+        for entry in entries {
+            let name = entry.unwrap().file_name();
+            assert!(!name.to_string_lossy().starts_with('.'), "left {name:?}");
+        }
+    }
+}
+
+#[test]
+fn a_failed_replace_puts_the_old_skill_back_without_the_trash() {
+    let env = Env::new();
+    let mine = env.agent_dir(Agent::Claude).join("pdf");
+    fs::create_dir_all(&mine).unwrap();
+    fs::write(mine.join("SKILL.md"), "mine").unwrap();
+    // The list of installed skills cannot be written, which is the last step that can fail
+    // before anything goes to the Trash.
+    fs::create_dir_all(env.data.join("installed.json")).unwrap();
+
+    let result = env
+        .lib
+        .install(&origin("pdf"), &simple_pkg("pdf", "new"), true);
+    assert!(result.is_err());
+    assert_eq!(fs::read_to_string(mine.join("SKILL.md")).unwrap(), "mine");
+    assert!(env.trash.trashed_paths().is_empty());
+    assert_no_leftovers(&env);
+}
+
+#[test]
+fn an_old_skill_left_aside_by_a_crash_is_never_lost() {
+    let env = Env::new();
+    let dir = env.agent_dir(Agent::Claude);
+    let two_hours_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(7200);
+    for name in ["gone", "there"] {
+        let aside = dir.join(format!(".download-any-skill-old-{name}"));
+        fs::create_dir_all(&aside).unwrap();
+        let file = aside.join("SKILL.md");
+        fs::write(&file, "old").unwrap();
+        let opened = fs::File::options().write(true).open(&file).unwrap();
+        opened.set_modified(two_hours_ago).unwrap();
+    }
+    fs::create_dir_all(dir.join("there")).unwrap();
+    fs::write(dir.join("there/SKILL.md"), "new").unwrap();
+
+    Library::with_trasher(env.home.clone(), env.data.clone(), env.trash.clone());
+
+    let read = |name: &str| fs::read_to_string(dir.join(name).join("SKILL.md")).unwrap();
+    assert_eq!(read("gone"), "old");
+    assert_eq!(read("there"), "new");
+    let trashed = env.trash.trashed_paths();
+    assert_eq!(trashed, [dir.join("there-old")]);
+    assert!(!dir.join("there-old").exists());
+    assert_no_leftovers(&env);
+
+    // When the Trash fails, it waits for the next start.
+    let aside = dir.join(".download-any-skill-old-there");
+    fs::create_dir_all(&aside).unwrap();
+    fs::write(aside.join("SKILL.md"), "old").unwrap();
+    env.trash.set_fail_on(Some(dir.join("there-old")));
+    Library::with_trasher(env.home.clone(), env.data.clone(), env.trash.clone());
+    assert!(aside.join("SKILL.md").is_file());
+    assert_eq!(read("there"), "new");
+
+    // Until then it is in the way of another replacement, which must not overwrite it.
+    let result = env
+        .lib
+        .install(&origin("there"), &simple_pkg("there", "newer"), true);
+    assert!(result.is_err());
+    assert_eq!(read("there"), "new");
+    assert!(aside.join("SKILL.md").is_file());
 }
 
 #[cfg(unix)]
+#[test]
+fn an_old_skill_is_not_trashed_when_the_new_one_was_lost() {
+    let env = Env::new();
+    let dest = env.agent_dir(Agent::Claude).join("pdf");
+    fs::create_dir_all(&dest).unwrap();
+    fs::write(dest.join("SKILL.md"), "mine").unwrap();
+    let staged =
+        crate::stage_package(&env.agent_dir(Agent::Claude), &simple_pkg("pdf", "new")).unwrap();
+    let staged_path = staged.path().to_path_buf();
+    let kind = Some(crate::ExistingKind::Directory);
+    let swap = crate::Swap::start(dest.clone(), kind, staged).unwrap();
+    // The new skill cannot be moved back out, so undoing deletes it.
+    fs::write(&staged_path, "in the way").unwrap();
+
+    assert!(swap.trash_old(env.trash.as_ref()).is_err());
+    assert_eq!(fs::read_to_string(dest.join("SKILL.md")).unwrap(), "mine");
+    assert!(env.trash.trashed_paths().is_empty());
+}
+
+#[test]
+fn a_second_copy_of_the_app_waits_for_a_running_install() {
+    let env = Env::new();
+    let aside = env
+        .agent_dir(Agent::Claude)
+        .join(".download-any-skill-old-pdf");
+    fs::create_dir_all(&aside).unwrap();
+    let running = env.lib.lock().unwrap();
+    let (home, data, trash) = (env.home.clone(), env.data.clone(), env.trash.clone());
+    let second = std::thread::spawn(move || Library::with_trasher(home, data, trash));
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    assert!(!second.is_finished());
+    assert!(aside.exists());
+    drop(running);
+    second.join().unwrap();
+    assert!(!aside.exists());
+}
+
+#[test]
+fn agents_whose_parent_folder_is_linked_install_once() {
+    let env = Env::new();
+    fs::create_dir_all(env.home.join(".claude")).unwrap();
+    link_folder(env.home.join(".claude"), env.home.join(".codex")).unwrap();
+    env.lib
+        .save_settings(&Settings {
+            install_to: vec![Tool::Claude, Tool::Codex],
+            theme: Theme::System,
+        })
+        .unwrap();
+    env.lib
+        .install(&origin("pdf"), &simple_pkg("pdf", "new"), false)
+        .unwrap();
+    assert!(env.home.join(".claude/skills/pdf/SKILL.md").is_file());
+    assert_no_leftovers(&env);
+}
+
+#[test]
+fn names_that_windows_reads_as_another_file_are_spotted() {
+    for name in [
+        ".git.",
+        ".git ",
+        "SKILL.md.",
+        "SKILL.md::$DATA",
+        "a:b",
+        "what?.md",
+        "tab\t.md",
+        "nul",
+        "NUL.txt",
+        "con .md",
+        "Aux.tar.gz",
+        "com1",
+        "LPT9.md",
+        "com\u{b9}",
+        "conin$",
+    ] {
+        assert!(!is_windows_name(name), "{name:?} should be refused");
+    }
+    for name in [
+        "SKILL.md",
+        ".gitignore",
+        "common.md",
+        "com.md",
+        "com10.md",
+        "console.py",
+        "nullable.rs",
+        "auxiliary",
+        "a b.md",
+        "caf\u{e9}.md",
+    ] {
+        assert!(is_windows_name(name), "{name:?} should be fine");
+    }
+}
+
 #[test]
 fn symlink_removal_keeps_external_target_and_handles_cross_placement_links() {
     let env = Env::new();
@@ -709,14 +900,14 @@ fn symlink_removal_keeps_external_target_and_handles_cross_placement_links() {
     let claude_dir = env.agent_dir(Agent::Claude);
     fs::create_dir_all(&claude_dir).unwrap();
     let ext_link = claude_dir.join("ext");
-    std::os::unix::fs::symlink(&external, &ext_link).unwrap();
+    link_folder(&external, &ext_link).unwrap();
 
     let skills = env.lib.list().unwrap();
     assert_eq!(skills.len(), 1);
     assert_eq!(
         skills[0].placements[0].link_target.as_deref(),
         Some(
-            fs::canonicalize(&external)
+            dunce::canonicalize(&external)
                 .unwrap()
                 .to_string_lossy()
                 .as_ref()
@@ -740,7 +931,7 @@ fn symlink_removal_keeps_external_target_and_handles_cross_placement_links() {
     .unwrap();
 
     let claude_link = claude_dir.join("shared-one");
-    std::os::unix::fs::symlink(&codex_real, &claude_link).unwrap();
+    link_folder(&codex_real, &claude_link).unwrap();
 
     let skills = env.lib.list().unwrap();
     assert_eq!(skills.len(), 1);
@@ -816,14 +1007,13 @@ fn grouped_copies_sorting_and_dot_folders() {
     assert_eq!(skills[1].placements[0].agent, Agent::Codex);
 }
 
-#[cfg(unix)]
 #[test]
 fn dangling_symlink_ignored_by_list_and_conflicts_on_install() {
     let env = Env::new();
     let claude_dir = env.agent_dir(Agent::Claude);
     fs::create_dir_all(&claude_dir).unwrap();
     let dangling = claude_dir.join("pdf");
-    std::os::unix::fs::symlink(env.home.join("does-not-exist"), &dangling).unwrap();
+    link_folder(env.home.join("does-not-exist"), &dangling).unwrap();
 
     assert!(env.lib.list().unwrap().is_empty());
 
@@ -916,7 +1106,6 @@ fn unreadable_skill_does_not_hide_others_and_read_unknown_is_not_found() {
     assert!(matches!(err, SkillError::NotFound(_)));
 }
 
-#[cfg(unix)]
 #[test]
 fn replacing_symlink_keeps_target_and_rolls_back_on_second_failure() {
     let env = Env::new();
@@ -938,7 +1127,7 @@ fn replacing_symlink_keeps_target_and_rolls_back_on_second_failure() {
     let claude_dir = env.agent_dir(Agent::Claude);
     fs::create_dir_all(&claude_dir).unwrap();
     let claude_link = claude_dir.join("pdf");
-    std::os::unix::fs::symlink(&external, &claude_link).unwrap();
+    link_folder(&external, &claude_link).unwrap();
 
     let codex_pdf = env.agent_dir(Agent::Codex).join("pdf");
     fs::create_dir_all(&codex_pdf).unwrap();
@@ -991,14 +1180,13 @@ fn manifest_ignores_gone_entries() {
     assert!(env.lib.list().unwrap().is_empty());
 }
 
-#[cfg(unix)]
 #[test]
 fn agents_that_share_one_physical_folder_install_and_remove_once() {
     let env = Env::new();
     let shared = env.agent_dir(Agent::Shared);
     fs::create_dir_all(&shared).unwrap();
     fs::create_dir_all(env.home.join(".claude")).unwrap();
-    std::os::unix::fs::symlink(&shared, env.agent_dir(Agent::Claude)).unwrap();
+    link_folder(&shared, env.agent_dir(Agent::Claude)).unwrap();
     env.lib
         .save_settings(&Settings {
             install_to: vec![Tool::Claude, Tool::Shared],
@@ -1020,32 +1208,41 @@ fn agents_that_share_one_physical_folder_install_and_remove_once() {
     assert_eq!(env.trash.trashed_paths().len(), 1);
 }
 
-/// Run with `XDG_DATA_HOME=$(mktemp -d) cargo test -p skill-library -- --ignored`.
-#[cfg(target_os = "linux")]
+/// Uses the system's own Trash, so it only runs on GitHub's machines, or on Linux with
+/// `XDG_DATA_HOME=$(mktemp -d) cargo test -p skill-library -- --ignored`.
 #[test]
 #[ignore = "uses the system Trash"]
-fn system_trash_puts_a_folder_back_even_through_a_linked_parent() {
-    let data = PathBuf::from(std::env::var_os("XDG_DATA_HOME").expect("set XDG_DATA_HOME"));
+fn replace_and_remove_work_with_the_system_trash() {
+    let data = std::env::var_os("XDG_DATA_HOME").map(PathBuf::from);
+    let throwaway = data.filter(|data| data.starts_with(std::env::temp_dir()));
     assert!(
-        data.starts_with(std::env::temp_dir()),
+        throwaway.is_some() || std::env::var_os("CI").is_some(),
         "refusing to use the real Trash"
     );
-    let root = TempDir::new_in(&data).unwrap();
-    let real = root.path().join("real");
-    fs::create_dir_all(real.join("pdf")).unwrap();
-    fs::write(real.join("pdf/SKILL.md"), "old").unwrap();
-    let link = root.path().join("link");
-    std::os::unix::fs::symlink(&real, &link).unwrap();
+    let root = TempDir::new_in(throwaway.clone().unwrap_or(std::env::temp_dir())).unwrap();
+    let env = Env::new_in(root);
+    let lib = Library::new(env.home.clone(), env.data.clone());
+    // People keep their skills elsewhere and link to them.
+    let elsewhere = env.home.join("elsewhere");
+    fs::create_dir_all(elsewhere.join("pdf")).unwrap();
+    fs::write(elsewhere.join("pdf/SKILL.md"), "mine").unwrap();
+    fs::create_dir_all(env.home.join(".claude")).unwrap();
+    link_folder(&elsewhere, env.agent_dir(Agent::Claude)).unwrap();
 
-    SystemTrash.trash(&link.join("pdf")).unwrap();
-    assert!(!real.join("pdf").exists());
-    assert!(data.join("Trash/files/pdf/SKILL.md").is_file());
+    let installed = lib
+        .install(&origin("pdf"), &simple_pkg("pdf", "new"), true)
+        .unwrap();
+    let now = fs::read_to_string(elsewhere.join("pdf/SKILL.md")).unwrap();
+    assert!(now.ends_with("new\n"), "{now}");
+    assert_no_leftovers(&env);
+    #[cfg(target_os = "linux")]
+    if let Some(data) = &throwaway {
+        let trashed = fs::read_to_string(data.join("Trash/files/pdf/SKILL.md")).unwrap();
+        assert_eq!(trashed, "mine");
+    }
 
-    SystemTrash.restore(&link.join("pdf")).unwrap();
-    assert_eq!(
-        fs::read_to_string(real.join("pdf/SKILL.md")).unwrap(),
-        "old"
-    );
+    lib.remove(&installed.id).unwrap();
+    assert!(!elsewhere.join("pdf").exists());
 }
 
 #[test]
@@ -1089,7 +1286,6 @@ fn identical_real_folder_is_left_alone_and_records_origin() {
     assert!(listed[0].installed_at.is_some());
 }
 
-#[cfg(unix)]
 #[test]
 fn identical_symlink_to_folder_is_left_alone_and_records_origin() {
     let env = Env::new();
@@ -1107,7 +1303,7 @@ fn identical_symlink_to_folder_is_left_alone_and_records_origin() {
     let claude_dir = env.agent_dir(Agent::Claude);
     fs::create_dir_all(&claude_dir).unwrap();
     let dest = claude_dir.join("pdf");
-    std::os::unix::fs::symlink(&external, &dest).unwrap();
+    link_folder(&external, &dest).unwrap();
 
     let installed = env.lib.install(&orig, &package, false).unwrap();
     assert_eq!(installed.origin.as_ref(), Some(&orig));
@@ -1128,7 +1324,7 @@ fn identical_symlink_to_folder_is_left_alone_and_records_origin() {
     assert_eq!(
         listed[0].placements[0].link_target.as_deref(),
         Some(
-            fs::canonicalize(&external)
+            dunce::canonicalize(&external)
                 .unwrap()
                 .to_string_lossy()
                 .as_ref()
@@ -1136,7 +1332,6 @@ fn identical_symlink_to_folder_is_left_alone_and_records_origin() {
     );
 }
 
-#[cfg(unix)]
 #[test]
 fn conflict_messages_cover_folder_symlink_edited_and_multiple_destinations() {
     let env = Env::new();
@@ -1152,14 +1347,14 @@ fn conflict_messages_cover_folder_symlink_edited_and_multiple_destinations() {
     )
     .unwrap();
     let external_alias = env.home.join("alias-target");
-    std::os::unix::fs::symlink(&external_real, &external_alias).unwrap();
+    link_folder(&external_real, &external_alias).unwrap();
 
     let claude_dir = env.agent_dir(Agent::Claude);
     fs::create_dir_all(&claude_dir).unwrap();
     let claude_pdf = claude_dir.join("pdf");
-    std::os::unix::fs::symlink(&external_alias, &claude_pdf).unwrap();
+    link_folder(&external_alias, &claude_pdf).unwrap();
 
-    let resolved = fs::canonicalize(&external_real).unwrap();
+    let resolved = dunce::canonicalize(&external_real).unwrap();
     let err = env.lib.install(&orig, &incoming, false).unwrap_err();
     assert_eq!(
         err,
@@ -1170,9 +1365,9 @@ fn conflict_messages_cover_folder_symlink_edited_and_multiple_destinations() {
     );
 
     // 2. Dangling symlink -> uses raw target
-    fs::remove_file(&claude_pdf).unwrap();
+    crate::remove_link(&claude_pdf).unwrap();
     let raw_missing = PathBuf::from("../nowhere/pdf");
-    std::os::unix::fs::symlink(&raw_missing, &claude_pdf).unwrap();
+    link_folder(&raw_missing, &claude_pdf).unwrap();
     let err = env.lib.install(&orig, &incoming, false).unwrap_err();
     assert_eq!(
         err,
@@ -1234,7 +1429,7 @@ You already have a different skill in a folder named pdf. It will move to the Tr
     );
 
     // Deduplicates identical conflict messages across multiple destinations
-    fs::remove_file(&claude_pdf).unwrap();
+    crate::remove_link(&claude_pdf).unwrap();
     fs::create_dir_all(&claude_pdf).unwrap();
     fs::write(
         claude_pdf.join("SKILL.md"),
@@ -1420,9 +1615,9 @@ fn library_new_cleans_only_stale_temp_dirs() {
     };
 
     // Stale temp dirs in all three folders -> must be removed
-    let stale_claude = claude_dir.join(".skill-app-tmp-abc");
-    let stale_codex = codex_dir.join(".skill-app-tmp-def");
-    let stale_shared = shared_dir.join(".skill-app-tmp-ghi");
+    let stale_claude = claude_dir.join(".download-any-skill-tmp-abc");
+    let stale_codex = codex_dir.join(".download-any-skill-tmp-def");
+    let stale_shared = shared_dir.join(".download-any-skill-tmp-ghi");
     for d in [&stale_claude, &stale_codex, &stale_shared] {
         fs::create_dir_all(d).unwrap();
         fs::write(d.join("SKILL.md"), b"partial").unwrap();
@@ -1430,11 +1625,11 @@ fn library_new_cleans_only_stale_temp_dirs() {
     }
 
     // Fresh temp dir -> must stay
-    let fresh_tmp = claude_dir.join(".skill-app-tmp-fresh");
+    let fresh_tmp = claude_dir.join(".download-any-skill-tmp-fresh");
     fs::create_dir_all(&fresh_tmp).unwrap();
 
     // Stale file with temp prefix -> must stay
-    let stale_file = claude_dir.join(".skill-app-tmp-file");
+    let stale_file = claude_dir.join(".download-any-skill-tmp-file");
     fs::write(&stale_file, b"keep").unwrap();
     set_old(&stale_file);
 
@@ -1443,8 +1638,8 @@ fn library_new_cleans_only_stale_temp_dirs() {
     fs::create_dir_all(&external_target).unwrap();
     fs::write(external_target.join("keep.txt"), b"keep").unwrap();
     set_old(&external_target);
-    let stale_link = claude_dir.join(".skill-app-tmp-link");
-    std::os::unix::fs::symlink(&external_target, &stale_link).unwrap();
+    let stale_link = claude_dir.join(".download-any-skill-tmp-link");
+    link_folder(&external_target, &stale_link).unwrap();
 
     // Stale other hidden directory -> must stay
     let other_hidden = claude_dir.join(".other-hidden");
@@ -1452,11 +1647,11 @@ fn library_new_cleans_only_stale_temp_dirs() {
     set_old(&other_hidden);
 
     // Stale nested temp directory inside a skill -> must stay (direct children only)
-    let nested_tmp = claude_dir.join("real-skill/.skill-app-tmp-nested");
+    let nested_tmp = claude_dir.join("real-skill/.download-any-skill-tmp-nested");
     fs::create_dir_all(&nested_tmp).unwrap();
     set_old(&nested_tmp);
 
-    // Staging uses the .skill-app-tmp- prefix
+    // Staging uses the .download-any-skill-tmp- prefix
     let staged = crate::stage_package(&claude_dir, &simple_pkg("test", "Body")).unwrap();
     assert!(
         staged
@@ -1465,7 +1660,7 @@ fn library_new_cleans_only_stale_temp_dirs() {
             .unwrap()
             .to_str()
             .unwrap()
-            .starts_with(".skill-app-tmp-")
+            .starts_with(".download-any-skill-tmp-")
     );
     drop(staged);
 
@@ -1482,14 +1677,13 @@ fn library_new_cleans_only_stale_temp_dirs() {
     assert!(nested_tmp.exists());
 }
 
-#[cfg(unix)]
 #[test]
 fn broken_symlink_skills_folder_returns_clear_error() {
     let env = Env::new();
     let claude_parent = env.home.join(".claude");
     fs::create_dir_all(&claude_parent).unwrap();
     let claude_dir = env.agent_dir(Agent::Claude);
-    std::os::unix::fs::symlink(env.home.join("does-not-exist"), &claude_dir).unwrap();
+    link_folder(env.home.join("does-not-exist"), &claude_dir).unwrap();
 
     let err = env
         .lib
@@ -1504,11 +1698,11 @@ fn broken_symlink_skills_folder_returns_clear_error() {
     );
 
     // Also when a later destination is a broken symlink, earlier destination is untouched
-    fs::remove_file(&claude_dir).unwrap();
+    crate::remove_link(&claude_dir).unwrap();
     let codex_parent = env.home.join(".codex");
     fs::create_dir_all(&codex_parent).unwrap();
     let codex_dir = env.agent_dir(Agent::Codex);
-    std::os::unix::fs::symlink(env.home.join("missing-codex"), &codex_dir).unwrap();
+    link_folder(env.home.join("missing-codex"), &codex_dir).unwrap();
 
     env.lib
         .save_settings(&Settings {
@@ -1531,7 +1725,6 @@ fn broken_symlink_skills_folder_returns_clear_error() {
     assert!(!claude_dir.exists());
 }
 
-#[cfg(unix)]
 #[test]
 fn rollback_never_touches_destinations_left_alone_under_rule_2() {
     let env = Env::new();
@@ -1584,7 +1777,7 @@ fn rollback_never_touches_destinations_left_alone_under_rule_2() {
     fs::create_dir_all(&external).unwrap();
     fs::write(external.join("SKILL.md"), b"---\nname: pdf\n---\nExact\n").unwrap();
     fs::write(external.join("helper.txt"), b"data").unwrap();
-    std::os::unix::fs::symlink(&external, &claude_pdf).unwrap();
+    link_folder(&external, &claude_pdf).unwrap();
 
     let err = env.lib.install(&orig, &package, true).unwrap_err();
     assert!(matches!(err, SkillError::Disk(_)));
@@ -1626,7 +1819,6 @@ fn a_used_or_edited_skill_still_knows_where_it_came_from() {
     assert!(matches!(result, Err(SkillError::Conflict(_))));
 }
 
-#[cfg(unix)]
 #[test]
 fn replacing_a_link_and_its_original_says_the_original_moves() {
     let env = Env::new();
@@ -1641,7 +1833,7 @@ fn replacing_a_link_and_its_original_says_the_original_moves() {
     fs::write(original.join("SKILL.md"), "mine").unwrap();
     fs::create_dir_all(env.agent_dir(Agent::Claude)).unwrap();
     let link = env.agent_dir(Agent::Claude).join("pdf");
-    std::os::unix::fs::symlink(&original, &link).unwrap();
+    link_folder(&original, &link).unwrap();
 
     let result = env
         .lib
@@ -1656,7 +1848,7 @@ fn replacing_a_link_and_its_original_says_the_original_moves() {
 
     // The original is an unedited install of ours, so only the link needs a question.
     fs::remove_dir_all(&original).unwrap();
-    fs::remove_file(&link).unwrap();
+    crate::remove_link(&link).unwrap();
     let only_shared = Settings {
         install_to: vec![Tool::Shared],
         theme: Theme::System,
@@ -1665,7 +1857,7 @@ fn replacing_a_link_and_its_original_says_the_original_moves() {
     env.lib
         .install(&origin("pdf"), &simple_pkg("pdf", "old"), false)
         .unwrap();
-    std::os::unix::fs::symlink(&original, &link).unwrap();
+    link_folder(&original, &link).unwrap();
     env.lib.save_settings(&settings).unwrap();
 
     let result = env
@@ -1678,7 +1870,7 @@ fn replacing_a_link_and_its_original_says_the_original_moves() {
         message,
         format!(
             "pdf is a link to {}. Both are replaced, and the original moves to the Trash.",
-            fs::canonicalize(&original).unwrap().display()
+            dunce::canonicalize(&original).unwrap().display()
         )
     );
 }

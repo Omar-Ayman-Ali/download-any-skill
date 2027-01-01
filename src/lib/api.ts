@@ -49,7 +49,7 @@ const desktop: Api = {
 export async function loadApi(): Promise<Api> {
   if (isTauri()) return desktop;
   if (import.meta.env.DEV) return (await import("./mock")).createMockApi();
-  throw new Error("Skill App only runs as a desktop app.");
+  throw new Error("Download Any Skill only runs as a desktop app.");
 }
 
 export function toSkillError(error: unknown): SkillError {

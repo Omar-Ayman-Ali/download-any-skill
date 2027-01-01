@@ -28,7 +28,7 @@ try {
   );
 } catch (error) {
   root.render(
-    <Notice title="Skill App could not start" alert>
+    <Notice title="Download Any Skill could not start" alert>
       {toSkillError(error).message}
     </Notice>,
   );

@@ -180,7 +180,7 @@ export function SkillPage({ skill }: { skill: SkillRef }) {
                   {!data.complete && (
                     <p className="detail-warn-line" role="note">
                       <AlertTriangle size={15} aria-hidden />
-                      <span>Some files, such as images or fonts, could not be downloaded.</span>
+                      <span>Some files are missing, such as links or files that could not be downloaded.</span>
                     </p>
                   )}
                 </>

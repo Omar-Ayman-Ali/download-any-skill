@@ -40,7 +40,10 @@ fn make_zip(entries: &[(&str, &[u8], Option<u32>, CompressionMethod)]) -> Vec<u8
     {
         let mut writer = ZipWriter::new(&mut cursor);
         for (name, bytes, mode, method) in entries {
-            let mut opts = SimpleFileOptions::default().compression_method(*method);
+            // On Windows the writer would leave out the permissions.
+            let mut opts = SimpleFileOptions::default()
+                .compression_method(*method)
+                .system(zip::System::Unix);
             if let Some(m) = mode {
                 opts = opts.unix_permissions(*m);
             }

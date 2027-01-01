@@ -1,8 +1,8 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "Skill App",
+  "productName": "Download Any Skill",
   "version": "0.1.0",
-  "identifier": "dev.skillapp.desktop",
+  "identifier": "io.github.omar-ayman-ali.download-any-skill",
   "build": {
     "beforeDevCommand": "pnpm dev",
     "devUrl": "http://localhost:1430",
@@ -11,7 +11,7 @@
   },
   "app": {
     "windows": [
-      { "title": "Skill App", "width": 1180, "height": 800, "minWidth": 420, "minHeight": 520 }
+      { "title": "Download Any Skill", "width": 1180, "height": 800, "minWidth": 420, "minHeight": 520 }
     ],
     "security": {
       "csp": "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; font-src 'self' data:; connect-src ipc: http://ipc.localhost"
@@ -19,6 +19,7 @@
   },
   "bundle": {
     "active": true,
+    "publisher": "Omar Ayman Ali",
     "targets": ["deb", "rpm", "appimage", "dmg", "nsis"],
     "icon": [
       "icons/32x32.png",
@@ -30,8 +31,13 @@
     ],
     "category": "DeveloperTool",
     "shortDescription": "Find agent skills and install them with one click",
+    "longDescription": "Searches public agent skills in one place, shows what a skill does, and installs it for Claude Code, Codex, Antigravity and other tools.",
     "license": "MIT",
-    "homepage": "https://github.com/Omar-Ayman-Ali/skill-app",
+    "homepage": "https://github.com/Omar-Ayman-Ali/download-any-skill",
+    "resources": {
+      "../LICENSE": "LICENSE",
+      "../third-party-licenses/*": "third-party-licenses/"
+    },
     "macOS": { "signingIdentity": "-" }
   }
 }

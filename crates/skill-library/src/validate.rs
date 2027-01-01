@@ -110,9 +110,32 @@ fn validate_relative_path(path: &str) -> Result<()> {
                 "The path '{path}' contains a .git folder."
             )));
         }
+        if cfg!(windows) && !is_windows_name(segment) {
+            return Err(SkillError::Unsafe(format!(
+                "Windows cannot store a file named '{path}'."
+            )));
+        }
     }
 
     Ok(())
+}
+
+/// Windows reads some names as another file: `.git.` is `.git`, `SKILL.md::$DATA` is `SKILL.md`,
+/// and `nul.txt` is a device. The checks above would miss those.
+pub(crate) fn is_windows_name(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or_default().trim_end();
+    let stem = stem.to_uppercase();
+    let is_port = ["COM", "LPT"].iter().any(|port| {
+        stem.strip_prefix(port)
+            .is_some_and(|n| n.chars().count() == 1 && n.contains(|c: char| c.is_numeric()))
+    });
+    !name.ends_with(['.', ' '])
+        && !name.contains(|c: char| c.is_control() || "<>:\"|?*".contains(c))
+        && !matches!(
+            stem.as_str(),
+            "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+        )
+        && !is_port
 }
 
 fn sanitize_folder_name(raw: &str) -> Option<String> {
@@ -136,7 +159,7 @@ fn sanitize_folder_name(raw: &str) -> Option<String> {
         trimmed
     };
     let final_name = capped.trim_end_matches(['-', '.']);
-    if final_name.is_empty() {
+    if final_name.is_empty() || (cfg!(windows) && !is_windows_name(final_name)) {
         None
     } else {
         Some(final_name.to_owned())

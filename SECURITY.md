@@ -2,21 +2,22 @@
 
 ## Report a problem
 
-[Report it privately on GitHub](https://github.com/Omar-Ayman-Ali/skill-app/security/advisories/new). Please do not open a public issue. Only the latest release gets fixes.
+[Report it privately on GitHub](https://github.com/Omar-Ayman-Ali/download-any-skill/security/advisories/new). Please do not open a public issue. Only the latest release gets fixes.
 
-If you found a harmful **skill**, report it to the directory that lists it. Skill App does not host skills.
+If you found a harmful **skill**, report it to the directory that lists it. Download Any Skill does not host skills.
 
 ## What the app guards against
 
 A skill comes from a stranger, and the app treats it that way.
 
 - It never runs anything from a skill. Instructions are shown without raw HTML or remote images.
-- It rejects packages with absolute paths, `..`, backslashes, `.git` or links inside them.
+- It rejects packages with absolute paths, `..`, backslashes or `.git` inside them. On Windows it also rejects names that Windows reads as another file, like `SKILL.md.` or `nul`.
+- It leaves out links inside a package, and tells you that files are missing.
 - A skill can have at most 2,000 files, 25 MB in one file and 60 MB in total.
-- It downloads to a temporary folder first, so a failed install leaves nothing behind.
-- It never replaces a skill without asking. The old one goes to the Trash.
-- Removing a skill moves it to the Trash. If it is a link, only the link goes.
-- It asks again before it installs a skill that is rated critical or whose audits could not be checked.
+- It prepares a skill in a temporary folder and then moves it into place, so a broken download never leaves half a skill behind.
+- It asks before it replaces a different skill, or one that you changed. The old one goes to the Trash.
+- Removing a skill moves it to the Trash. If it is a link to a folder elsewhere, only the link goes and the original stays. If the original is in another of the agents' skill folders, it is the same skill, so both go.
+- It asks again before it installs a skill that is rated critical, or when the audits could not be loaded. It does **not** ask about a skill that is rated high or that nobody has audited. The skill's page shows both.
 
 A way around any of these is a security problem, and so is anything that lets a skill, a directory or a web page run code through the app.
 

@@ -63,7 +63,7 @@ describe("SkillPage", () => {
     expect(screen.getByText("Medium risk")).toBeTruthy();
     expect(screen.getByText("High risk")).toBeTruthy();
     expect(screen.getByText("Contains 3 scripts your agent may run.")).toBeTruthy();
-    expect(screen.getByText("Some files, such as images or fonts, could not be downloaded.")).toBeTruthy();
+    expect(screen.getByText("Some files are missing, such as links or files that could not be downloaded.")).toBeTruthy();
 
     // Only 12 files initially, then expand all 16.
     expect(screen.queryByText("assets/file-11.txt")).toBeNull();

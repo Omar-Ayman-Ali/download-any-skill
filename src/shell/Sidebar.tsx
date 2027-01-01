@@ -51,7 +51,7 @@ export function Sidebar() {
     <aside className="shell-sidebar" aria-label="Sidebar">
       <div className="shell-brand">
         <img src="/icon.svg" alt="" className="shell-mark" width={24} height={24} />
-        <span className="shell-title">Skill App</span>
+        <span className="shell-title">Download Any Skill</span>
       </div>
 
       <nav ref={nav} className="shell-nav" aria-label="Main">
