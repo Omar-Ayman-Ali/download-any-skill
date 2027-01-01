@@ -150,6 +150,7 @@ export function createMockApi(delay = 350): Api {
               { provider: "Socket", risk: "safe" },
               { provider: "Snyk", risk: "high" },
             ],
+        auditsOutdated: skill.slug === "agent-browser",
         allowedTools: skill.slug === "agent-browser" ? "Bash(agent-browser:*), Bash(npx agent-browser:*)" : null,
         hooks: summary.flagged,
         complete: skill.slug !== "canvas-design",

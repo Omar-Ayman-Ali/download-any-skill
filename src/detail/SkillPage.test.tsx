@@ -50,6 +50,7 @@ describe("SkillPage", () => {
             { provider: "CheckTwo", risk: "medium" },
             { provider: "Snyk", risk: "high" },
           ],
+          auditsOutdated: true,
           allowedTools: null,
           hooks: false,
           complete: false,
@@ -62,6 +63,9 @@ describe("SkillPage", () => {
     expect(screen.getByText("Low risk")).toBeTruthy();
     expect(screen.getByText("Medium risk")).toBeTruthy();
     expect(screen.getByText("High risk")).toBeTruthy();
+    expect(
+      screen.getByText("These ratings may be for an older version of this skill, or for other files."),
+    ).toBeTruthy();
     expect(screen.getByText("Contains 3 scripts your agent may run.")).toBeTruthy();
     expect(screen.getByText("Some files are missing, such as links or files that could not be downloaded.")).toBeTruthy();
 
@@ -116,6 +120,7 @@ describe("SkillPage", () => {
       readme: "# PDF",
       files: [],
       audits: [],
+      auditsOutdated: false,
       allowedTools: null,
       hooks: false,
       complete: true,
@@ -131,6 +136,7 @@ describe("SkillPage", () => {
           ...(await mock.detail(ref)),
           files: [{ path: "SKILL.md", size: null, executable: false }],
           audits: null,
+          auditsOutdated: false,
           allowedTools: "Bash(git:*)",
           hooks: true,
         }),

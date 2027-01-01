@@ -13,8 +13,8 @@ A skill comes from a stranger, and the app treats it that way.
 - It never runs anything from a skill. Instructions are shown without raw HTML or remote images.
 - It rejects packages with absolute paths, `..`, backslashes or `.git` inside them. On Windows it also rejects names that Windows reads as another file, like `SKILL.md.` or `nul`.
 - It leaves out links inside a package, and tells you that files are missing. It also leaves out `.claude-plugin` folders, because Claude Code would load the skill as a plugin and run its hooks.
-- It looks up the ratings of what it downloaded, under every name the skill goes by, and the worst one counts. Ratings are about the newest version, so good ones are not shown for an older version, a branch or a fork.
-- It only believes a plain header in `SKILL.md`. An odd one could show an agent hooks that the app does not see, so the app then expects them.
+- It looks up the ratings of what it downloaded, under every name the skill and its repository go by, and the worst one counts. It compares the files with those that skills.sh has, and says so when the ratings may be for other files: an older version, a branch, or another skill with the same name.
+- It only believes a plain header in `SKILL.md`. An odd one could show an agent hooks or tools that the app does not see, so the app then expects any of them.
 - A skill can have at most 2,000 files, 25 MB in one file and 60 MB in total.
 - It prepares a skill in a temporary folder and then moves it into place, so a broken download never leaves half a skill behind.
 - It asks before it replaces a different skill, or one that you changed. The old one goes to the Trash.
@@ -23,13 +23,14 @@ A skill comes from a stranger, and the app treats it that way.
 
 An agent that uses the app as an MCP server gets less than a person does, because text in a skill can try to trick it:
 
-- It can only read and install what came up in its own search, exactly as listed. So no text can send it to another spelling, another repository or a website of its choice.
+- It can only read and install what came up in its own search, exactly as listed. So no text can send it straight to another spelling, another repository or a website. A text can still talk an agent into searching for something, and that search goes to skills.sh, ClawHub and GitHub.
 - It cannot install a skill that is rated critical, or whose ratings could not be loaded.
-- When a skill is rated high, when a rating is missing or unreadable, when it has hooks, or when it may use tools without asking that do more than look, nothing is installed yet. The agent gets all the reasons and a code. The code only works for the same reasons and the same files. The app cannot check that the agent really asked you, so keep your agent's own question before `install_skill` turned on.
+- Nothing is installed yet when a skill is rated high, when ratings are missing, unreadable or may be for other files, when it comes from a branch or commit, when it has hooks, when it may use tools without asking that do more than look, or when its files changed after the agent read them. The agent gets all the reasons, in the app's own words. To go on, it has to send them back with a code that only works for the same reasons and the same files.
+- The app cannot check that the agent really asked you. So keep your agent's own question before `install_skill` turned on. It shows you the same reasons, in `confirm`.
 - It cannot remove a skill, or replace one that you made or changed.
 
 A way around any of these is a security problem, and so is anything that lets a skill, a directory or a web page run code through the app.
 
 ## What it cannot do
 
-An installed skill has whatever power your agent gives it. The app cannot tell whether instructions are harmful, and an audit can miss it. Read a skill before you install it.
+An installed skill has whatever power your agent gives it. The app cannot tell whether instructions are harmful, and an audit can miss it, or be older than the files that skills.sh has now. Read a skill before you install it.

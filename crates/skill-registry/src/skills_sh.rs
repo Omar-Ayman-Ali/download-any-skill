@@ -6,9 +6,9 @@ use skill_types::{Audit, Registry, Result, Risk, SkillError, SkillRef, SkillSumm
 
 use crate::Endpoints;
 use crate::http::{
-    HttpClient, MAX_AUDIT_BYTES, MAX_JSON_BYTES, MAX_TOTAL_BYTES, encode_path, percent_encode,
-    split_owner_repo, validate_github_owner, validate_github_repo, validate_public_host,
-    validate_single_slug,
+    HttpClient, MAX_AUDIT_BYTES, MAX_JSON_BYTES, MAX_TOTAL_BYTES, encode_path, git_blob_sha1,
+    normalize_root_skill_md, percent_encode, split_owner_repo, validate_github_owner,
+    validate_github_repo, validate_public_host, validate_single_slug,
 };
 
 #[derive(Deserialize)]
@@ -57,6 +57,48 @@ pub(crate) struct DownloadResponse {
 pub(crate) struct DownloadFile {
     pub path: String,
     pub contents: String,
+}
+
+/// The git hashes of the files that skills.sh has of a skill. Its ratings are about those files.
+pub(crate) struct SkillCopy(HashMap<String, String>);
+
+impl SkillCopy {
+    pub(crate) fn of(download: &DownloadResponse) -> Self {
+        let mut files: Vec<_> = download
+            .files
+            .iter()
+            .map(|file| (file.path.clone(), git_blob_sha1(file.contents.as_bytes())))
+            .collect();
+        normalize_root_skill_md(&mut files, |file| &file.0, |file, path| file.0 = path);
+        Self(files.into_iter().collect())
+    }
+
+    /// Whether these are the files that were rated, given as paths with their git hashes.
+    /// skills.sh leaves out pictures and the like, so those may be new.
+    pub(crate) fn matches<'a>(&self, files: impl Iterator<Item = (&'a str, &'a str)>) -> bool {
+        let mut same = 0;
+        for (path, hash) in files {
+            match self.0.get(path) {
+                Some(known) if known == hash => same += 1,
+                None if is_media(path) => {}
+                _ => return false,
+            }
+        }
+        same > 0 && same == self.0.len()
+    }
+
+    pub(crate) fn skill_md(&self) -> Option<&str> {
+        self.0.get("SKILL.md").map(String::as_str)
+    }
+}
+
+fn is_media(path: &str) -> bool {
+    const MEDIA: [&str; 20] = [
+        "avif", "bmp", "eot", "gif", "ico", "jpeg", "jpg", "mov", "mp3", "mp4", "ogg", "otf",
+        "png", "svg", "ttf", "wav", "webm", "webp", "woff", "woff2",
+    ];
+    path.rsplit_once('.')
+        .is_some_and(|(_, end)| MEDIA.contains(&end.to_ascii_lowercase().as_str()))
 }
 
 #[derive(Deserialize)]
@@ -189,45 +231,52 @@ pub(crate) fn find_skill_md(files: &[DownloadFile]) -> Option<&DownloadFile> {
     })
 }
 
-/// The worst rating by each provider, over every name the skill goes by.
+/// What skills.sh says about one skill.
+pub(crate) struct Rated {
+    pub owner: String,
+    pub repo: String,
+    pub name: String,
+    pub audits: Vec<Audit>,
+}
+
+/// The ratings for every one of `names` that has any.
 ///
 /// The audit service sometimes answers that it has nothing about a skill while skills.sh shows its
 /// ratings, even critical ones. So a name without an answer only counts as unrated when its page
 /// on skills.sh says so, too.
-pub(crate) async fn audits_for_names(
+pub(crate) async fn ratings(
     http: &HttpClient,
     endpoints: &Endpoints,
     owner: &str,
     repo: &str,
     names: &[String],
-) -> Result<Vec<Audit>> {
+) -> Result<Vec<Rated>> {
     let mut known = audits_from_service(http, &endpoints.audit, owner, repo, names).await?;
     let mut all = Vec::new();
     for name in names {
         if let Some(audits) = known.remove(name).filter(|audits| !audits.is_empty()) {
-            all.extend(audits);
+            all.push(Rated {
+                owner: owner.to_owned(),
+                repo: repo.to_owned(),
+                name: name.clone(),
+                audits,
+            });
             continue;
         }
-        let Some(page) = ratings_page(http, &endpoints.skills_sh, owner, repo, name).await? else {
+        let Some(mut page) = ratings_page(http, &endpoints.skills_sh, owner, repo, name).await?
+        else {
             continue;
         };
-        all.extend(page.audits);
         // The service is strict about capitals and the page is not, so ask again in its words.
         if (page.owner.as_str(), page.repo.as_str(), &page.name) != (owner, repo, name) {
-            let names = [page.name];
+            let names = [page.name.clone()];
             let again =
                 audits_from_service(http, &endpoints.audit, &page.owner, &page.repo, &names);
-            all.extend(again.await?.into_values().flatten());
+            page.audits.extend(again.await?.into_values().flatten());
         }
+        all.push(page);
     }
-    Ok(worst(all))
-}
-
-struct RatingsPage {
-    owner: String,
-    repo: String,
-    name: String,
-    audits: Vec<Audit>,
+    Ok(all)
 }
 
 /// What a skill's page on skills.sh says. `None` when skills.sh does not list it. Anything that
@@ -238,7 +287,7 @@ async fn ratings_page(
     owner: &str,
     repo: &str,
     name: &str,
-) -> Result<Option<RatingsPage>> {
+) -> Result<Option<Rated>> {
     let unreadable = || SkillError::Other("Could not read the safety ratings.".into());
     let base = skills_sh_base.trim_end_matches('/');
     let path = format!("/{owner}/{repo}/{}", percent_encode(name));
@@ -313,7 +362,7 @@ async fn ratings_page(
     let name = own_name
         .filter(|own| own.eq_ignore_ascii_case(name))
         .unwrap_or(name);
-    Ok(Some(RatingsPage {
+    Ok(Some(Rated {
         owner: owner.to_owned(),
         repo: repo.to_owned(),
         name: name.to_owned(),

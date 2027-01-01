@@ -10,7 +10,7 @@ mod well_known;
 #[cfg(test)]
 mod tests;
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::pin::pin;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -27,10 +27,12 @@ use crate::http::{
     normalize_root_skill_md, normalize_skill_name, parse_github_source, split_owner_repo,
     validate_github_folder_path,
 };
+use crate::skills_sh::SkillCopy;
 
 const MAX_DESCRIBE_CACHE: usize = 512;
 const MAX_DESCRIBE_CONCURRENCY: usize = 8;
 const MAX_SUMMARY_CACHE: usize = 2_000;
+const MAX_COPY_CACHE: usize = 64;
 const MAX_PACKAGE_CACHE_COUNT: usize = 8;
 const MAX_PACKAGE_CACHE_BYTES: usize = 100 * 1024 * 1024;
 
@@ -39,7 +41,68 @@ struct SummaryMeta {
     installs: Option<u64>,
     official: bool,
     from_popular: bool,
-    flagged: bool,
+}
+
+/// What others found out about the safety of a skill.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Ratings {
+    /// The worst rating by each provider. Empty when nobody has rated the skill.
+    pub audits: Vec<Audit>,
+    /// They may be about other files than these, such as an older version or another skill that
+    /// has the same name.
+    pub outdated: bool,
+}
+
+/// The files of a skill, without what is in them.
+struct Contents {
+    skill_md: Option<String>,
+    files: Vec<FileInfo>,
+    /// The git hash of every file, in the same order. Empty where no directory rates such skills.
+    hashes: Vec<String>,
+    complete: bool,
+}
+
+impl Contents {
+    fn of(package: &SkillPackage) -> Self {
+        let info = |file: &skill_types::PackageFile| FileInfo {
+            path: file.path.clone(),
+            size: Some(file.bytes.len() as u64),
+            executable: file.executable,
+        };
+        let files = package.files.iter();
+        Self {
+            skill_md: find_package_skill_md(package).map(str::to_owned),
+            files: files.clone().map(info).collect(),
+            hashes: files.map(|file| git_blob_sha1(&file.bytes)).collect(),
+            complete: package.complete,
+        }
+    }
+
+    fn in_folder(folder: github::FolderSelection, skill_md: Option<String>) -> Self {
+        let (files, hashes) = folder
+            .files
+            .into_iter()
+            .map(|file| {
+                let info = FileInfo {
+                    path: file.rel_path,
+                    size: file.size,
+                    executable: file.executable,
+                };
+                (info, file.sha)
+            })
+            .unzip();
+        Self {
+            skill_md,
+            files,
+            hashes,
+            complete: folder.complete,
+        }
+    }
+
+    fn are_those_of(&self, copy: &SkillCopy) -> bool {
+        let paths = self.files.iter().map(|file| file.path.as_str());
+        copy.matches(paths.zip(self.hashes.iter().map(String::as_str)))
+    }
 }
 
 #[derive(Clone)]
@@ -56,6 +119,11 @@ struct Inner {
     describe_flight: SingleFlight<SkillRef, Result<Option<String>>>,
     describe_sem: Arc<Semaphore>,
     package_cache: Mutex<PackageCache>,
+    /// What skills.sh has of the skills that were downloaded last, by owner, repository and name.
+    copies: Mutex<BoundedCache<[String; 3], Arc<SkillCopy>>>,
+    /// Source and name of every skill that a search result warned about. ClawHub does that for
+    /// skills from skills.sh, too, and says it nowhere else. So nothing is ever taken out.
+    flagged: Mutex<HashSet<[String; 2]>>,
 }
 
 struct BoundedCache<K, V> {
@@ -176,6 +244,8 @@ impl RegistryClient {
                 describe_flight: SingleFlight::default(),
                 describe_sem: Arc::new(Semaphore::new(MAX_DESCRIBE_CONCURRENCY)),
                 package_cache: Mutex::new(PackageCache::new()),
+                copies: Mutex::new(BoundedCache::new(MAX_COPY_CACHE)),
+                flagged: Mutex::default(),
             }),
         }
     }
@@ -385,7 +455,7 @@ impl RegistryClient {
     }
 
     pub async fn detail(&self, skill: &SkillRef) -> Result<SkillDetail> {
-        let (skill_md_text, files, complete, audits, claw_meta) = match skill.registry {
+        let (contents, ratings, claw_meta) = match skill.registry {
             Registry::ClawHub => {
                 let (pkg_res, meta_res) = tokio::join!(
                     self.fetch(skill),
@@ -401,14 +471,16 @@ impl RegistryClient {
                 );
                 let package = pkg_res?;
                 let meta = meta_res.ok().and_then(Result::ok);
-                let audits = meta.as_ref().map(claw_hub::audits_from_meta);
-                let (md, files, complete) = package_parts(&package);
-                (md, files, complete, audits, meta)
+                let ratings = meta.as_ref().map(|meta| Ratings {
+                    audits: self.with_warning(skill, claw_hub::audits_from_meta(meta)),
+                    outdated: false,
+                });
+                (Contents::of(&package), ratings, meta)
             }
             Registry::Github => {
                 let (owner, repo, git_ref) = parse_github_source(&skill.source)?;
-                let (md, files, complete) = if let Some(pkg) = self.cached_package(skill) {
-                    package_parts(&pkg)
+                let contents = if let Some(pkg) = self.cached_package(skill) {
+                    Contents::of(&pkg)
                 } else {
                     self.detail_github_from_tree(
                         owner,
@@ -418,20 +490,18 @@ impl RegistryClient {
                     )
                     .await?
                 };
-                let audits = self.ratings_soon(skill, md.as_deref()).await;
-                (md, files, complete, audits, None)
+                let ratings = self.ratings_soon(skill, &contents).await;
+                (contents, ratings, None)
             }
             Registry::SkillsSh => {
                 if let Some((owner, repo)) = split_owner_repo(&skill.source) {
-                    let (md, files, complete) =
-                        self.detail_skills_sh_github(skill, owner, repo).await?;
-                    let audits = self.ratings_soon(skill, md.as_deref()).await;
-                    (md, files, complete, audits, None)
+                    let contents = self.detail_skills_sh_github(skill, owner, repo).await?;
+                    let ratings = self.ratings_soon(skill, &contents).await;
+                    (contents, ratings, None)
                 } else if let Some(package) = self.cached_package(skill) {
-                    let (md, files, complete) = package_parts(&package);
-                    (md, files, complete, Some(Vec::new()), None)
+                    (Contents::of(&package), Some(Ratings::default()), None)
                 } else {
-                    match well_known::detail(
+                    let contents = match well_known::detail(
                         &self.inner.http,
                         &self.inner.endpoints,
                         &skill.source,
@@ -443,18 +513,23 @@ impl RegistryClient {
                             md,
                             files,
                             complete,
-                        } => (md, files, complete, Some(Vec::new()), None),
+                        } => Contents {
+                            skill_md: md,
+                            files,
+                            hashes: Vec::new(),
+                            complete,
+                        },
                         well_known::WellKnownDetail::Downloaded(package) => {
                             self.cache_package(skill, &package);
-                            let (md, files, complete) = package_parts(&package);
-                            (md, files, complete, Some(Vec::new()), None)
+                            Contents::of(&package)
                         }
-                    }
+                    };
+                    (contents, Some(Ratings::default()), None)
                 }
             }
         };
 
-        let (front, readme) = match skill_md_text {
+        let (front, readme) = match contents.skill_md {
             Some(text) => {
                 let (front, body) = split_frontmatter(&text);
                 (front, body.to_owned())
@@ -491,19 +566,11 @@ impl RegistryClient {
             .and_then(|m| m.downloads)
             .or_else(|| cached_summary.and_then(|m| m.installs));
         let official = cached_summary.is_some_and(|m| m.official);
-        let flagged = audits.as_deref().is_some_and(|list| {
-            list.iter()
-                .any(|a| a.provider == "ClawHub" && a.risk == Risk::Critical)
+        let flagged = ratings.as_ref().is_some_and(|ratings| {
+            let mut audits = ratings.audits.iter();
+            audits.any(|audit| audit.provider == "ClawHub" && audit.risk == Risk::Critical)
         });
-
-        let url = match skill.registry {
-            Registry::SkillsSh => skills_sh::skill_url(&skill.source, &skill.slug),
-            Registry::ClawHub => claw_hub::skill_url(&skill.source, &skill.slug),
-            Registry::Github => match parse_github_source(&skill.source) {
-                Ok((owner, repo, git_ref)) => github::skill_url(owner, repo, git_ref, &skill.slug),
-                Err(_) => format!("https://github.com/{}", skill.source),
-            },
-        };
+        let audits_outdated = ratings.as_ref().is_some_and(|ratings| ratings.outdated);
 
         Ok(SkillDetail {
             summary: SkillSummary {
@@ -513,14 +580,15 @@ impl RegistryClient {
                 installs,
                 official,
                 flagged,
-                url,
+                url: page_url(skill),
             },
             readme,
-            files,
-            audits,
+            files: contents.files,
+            audits: ratings.map(|ratings| ratings.audits),
+            audits_outdated,
             allowed_tools: front.allowed_tools,
             hooks: front.hooks,
-            complete,
+            complete: contents.complete,
         })
     }
 
@@ -530,7 +598,7 @@ impl RegistryClient {
         repo: &str,
         git_ref: &str,
         folder: &str,
-    ) -> Result<(Option<String>, Vec<FileInfo>, bool)> {
+    ) -> Result<Contents> {
         validate_github_folder_path(folder)?;
         let tree = self
             .inner
@@ -568,16 +636,7 @@ impl RegistryClient {
             ),
             None => None,
         };
-        let files = selection
-            .files
-            .into_iter()
-            .map(|f| FileInfo {
-                path: f.rel_path,
-                size: f.size,
-                executable: f.executable,
-            })
-            .collect();
-        Ok((md_text, files, selection.complete))
+        Ok(Contents::in_folder(selection, md_text))
     }
 
     async fn detail_skills_sh_github(
@@ -585,9 +644,9 @@ impl RegistryClient {
         skill: &SkillRef,
         owner: &str,
         repo: &str,
-    ) -> Result<(Option<String>, Vec<FileInfo>, bool)> {
+    ) -> Result<Contents> {
         if let Some(pkg) = self.cached_package(skill) {
-            return Ok(package_parts(&pkg));
+            return Ok(Contents::of(&pkg));
         }
 
         let (tree_res, dl_res) = tokio::join!(
@@ -598,22 +657,15 @@ impl RegistryClient {
                 repo,
                 "HEAD",
             ),
-            skills_sh::download(
-                &self.inner.http,
-                &self.inner.endpoints.skills_sh,
-                owner,
-                repo,
-                &skill.slug,
-            )
+            self.download_copy(owner, repo, &skill.slug)
         );
 
-        let dl = dl_res.ok();
+        let (dl, copy) = dl_res.ok().unzip();
         let tree = match tree_res {
             Ok(tree) => tree,
             Err(err @ (SkillError::RateLimited(_) | SkillError::Other(_))) => {
                 if let Some(dl) = dl {
-                    let pkg = package_from_skills_sh_download(dl)?;
-                    return Ok(package_parts(&pkg));
+                    return Ok(Contents::of(&package_from_skills_sh_download(dl)?));
                 }
                 return Err(err);
             }
@@ -621,7 +673,6 @@ impl RegistryClient {
         };
 
         let sh_md = dl.as_ref().and_then(|d| skills_sh::find_skill_md(&d.files));
-        let sh_md_bytes = sh_md.map(|f| f.contents.as_bytes());
         let folder = github::find_skill_folder(
             &self.inner.http,
             &self.inner.endpoints,
@@ -629,7 +680,7 @@ impl RegistryClient {
             owner,
             repo,
             &skill.slug,
-            sh_md_bytes,
+            copy.as_deref(),
         )
         .await?;
         let selection = github::select_folder_entries(&tree, &folder)?;
@@ -667,133 +718,154 @@ impl RegistryClient {
             None => None,
         };
 
-        let files = selection
-            .files
-            .into_iter()
-            .map(|f| FileInfo {
-                path: f.rel_path,
-                size: f.size,
-                executable: f.executable,
-            })
-            .collect();
-        Ok((md_text, files, selection.complete))
+        Ok(Contents::in_folder(selection, md_text))
     }
 
     /// The skill and its ratings. This is the only way to get something to install, because a
     /// skill can only be looked up safely once it is clear what it is: a repository gives the same
     /// skill for several spellings, and the ratings know just one of them.
     ///
-    /// No ratings means that nobody has rated it. An error means that this could not be found out.
-    pub async fn fetch_rated(
-        &self,
-        skill: &SkillRef,
-    ) -> Result<(SkillPackage, Result<Vec<Audit>>)> {
+    /// An error in place of the ratings means that they could not be found out.
+    pub async fn fetch_rated(&self, skill: &SkillRef) -> Result<(SkillPackage, Result<Ratings>)> {
         let package = self.fetch(skill).await?;
-        let audits = self.ratings(skill, find_package_skill_md(&package)).await;
-        Ok((package, audits))
-    }
-
-    async fn ratings(&self, skill: &SkillRef, skill_md: Option<&str>) -> Result<Vec<Audit>> {
-        let mut audits = self.published_ratings(skill, skill_md).await?;
-        // ClawHub also lists skills from skills.sh, and its warnings are only in its search results.
-        if skill.registry == Registry::SkillsSh
-            && self
-                .cached_summary(skill)
-                .is_some_and(|known| known.flagged)
-        {
-            audits.push(Audit {
-                provider: "ClawHub".into(),
-                risk: Risk::Critical,
-            });
-        }
-        Ok(audits)
+        let ratings = self.ratings(skill, &Contents::of(&package)).await;
+        Ok((package, ratings))
     }
 
     /// For a page that someone is waiting for. `None` when the ratings could not be loaded.
-    async fn ratings_soon(&self, skill: &SkillRef, skill_md: Option<&str>) -> Option<Vec<Audit>> {
-        tokio::time::timeout(Duration::from_secs(8), self.ratings(skill, skill_md))
+    async fn ratings_soon(&self, skill: &SkillRef, contents: &Contents) -> Option<Ratings> {
+        tokio::time::timeout(Duration::from_secs(8), self.ratings(skill, contents))
             .await
             .ok()?
             .ok()
     }
 
-    async fn published_ratings(
-        &self,
-        skill: &SkillRef,
-        skill_md: Option<&str>,
-    ) -> Result<Vec<Audit>> {
-        let (owner, repo, git_ref, asked) = match skill.registry {
+    async fn ratings(&self, skill: &SkillRef, contents: &Contents) -> Result<Ratings> {
+        let http = &self.inner.http;
+        let endpoints = &self.inner.endpoints;
+        let (owner, repo, asked) = match skill.registry {
             Registry::ClawHub => {
-                return claw_hub::audits(
-                    &self.inner.http,
-                    &self.inner.endpoints.claw_hub,
-                    &skill.source,
-                    &skill.slug,
-                )
-                .await;
+                let base = &endpoints.claw_hub;
+                let audits = claw_hub::audits(http, base, &skill.source, &skill.slug).await?;
+                return Ok(Ratings {
+                    audits: self.with_warning(skill, audits),
+                    outdated: false,
+                });
             }
             Registry::SkillsSh => match split_owner_repo(&skill.source) {
-                Some((owner, repo)) => (owner, repo, None, skill.slug.clone()),
+                Some((owner, repo)) => (owner, repo, skill.slug.clone()),
                 // Nobody rates what a website serves.
-                None => return Ok(Vec::new()),
+                None => return Ok(Ratings::default()),
             },
             Registry::Github => {
-                let (owner, repo, git_ref) = parse_github_source(&skill.source)?;
-                let folder = github_folder_name(repo, &skill.slug);
-                (owner, repo, git_ref, folder)
+                let (owner, repo, _) = parse_github_source(&skill.source)?;
+                (owner, repo, github_folder_name(repo, &skill.slug))
             }
         };
-        let skill_md = skill_md
+        let skill_md = contents
+            .skill_md
+            .as_deref()
             .ok_or_else(|| SkillError::Other("Could not read this skill's SKILL.md.".into()))?;
         let names = rated_names(&asked, split_frontmatter(skill_md).0.name.as_deref());
 
         let look_up = async {
-            let http = &self.inner.http;
-            let endpoints = &self.inner.endpoints;
-            let found = skills_sh::audits_for_names(http, endpoints, owner, repo, &names).await?;
-            if !found.is_empty() {
-                return Ok(found);
+            let (mut rated, moved_to) = tokio::try_join!(
+                skills_sh::ratings(http, endpoints, owner, repo, &names),
+                github::current_name(http, endpoints, owner, repo),
+            )?;
+            let mut sources = vec![format!("{owner}/{repo}")];
+            // GitHub still answers to a repository's old name, and each name has its own ratings.
+            if let Some((owner, repo)) = moved_to {
+                rated.extend(skills_sh::ratings(http, endpoints, &owner, &repo, &names).await?);
+                sources.push(format!("{owner}/{repo}"));
             }
-            // GitHub still answers to a repository's old name, but the ratings do not.
-            match github::current_name(http, endpoints, owner, repo).await? {
-                Some((owner, repo)) => {
-                    skills_sh::audits_for_names(http, endpoints, &owner, &repo, &names).await
+
+            let mut outdated = !rated.is_empty();
+            for skill in &rated {
+                let copy = self.copy(&skill.owner, &skill.repo, &skill.name).await;
+                if copy.is_some_and(|copy| contents.are_those_of(&copy)) {
+                    outdated = false;
+                    break;
                 }
-                None => Ok(found),
             }
+            let mut audits: Vec<Audit> = rated.into_iter().flat_map(|skill| skill.audits).collect();
+            if self.is_flagged(&sources, &names) {
+                audits.push(clawhub_warning());
+            }
+            Ok(Ratings {
+                audits: skills_sh::worst(audits),
+                outdated,
+            })
         };
-        let mut audits = tokio::time::timeout(Duration::from_secs(20), look_up)
+        tokio::time::timeout(Duration::from_secs(20), look_up)
             .await
-            .map_err(|_| SkillError::Offline("The audit check timed out.".into()))??;
-        if git_ref.is_some() {
-            // The ratings are about the newest version. Any other one can hold anything, even a
-            // stranger's commit from a fork, so a good rating means nothing for it.
-            audits.retain(|audit| audit.risk >= Risk::High);
+            .map_err(|_| SkillError::Offline("The audit check timed out.".into()))?
+    }
+
+    /// Adds the warning that ClawHub gave in its search results, if its page has none.
+    fn with_warning(&self, skill: &SkillRef, mut audits: Vec<Audit>) -> Vec<Audit> {
+        if self.is_flagged(
+            std::slice::from_ref(&skill.source),
+            std::slice::from_ref(&skill.slug),
+        ) {
+            audits.push(clawhub_warning());
         }
-        Ok(audits)
+        skills_sh::worst(audits)
+    }
+
+    fn is_flagged(&self, sources: &[String], names: &[String]) -> bool {
+        let flagged = self.inner.flagged.lock();
+        let flagged = flagged.unwrap_or_else(|err| err.into_inner());
+        sources.iter().any(|source| {
+            let mut names = names.iter();
+            names.any(|name| flagged.contains(&flag_key(source, name)))
+        })
+    }
+
+    async fn download_copy(
+        &self,
+        owner: &str,
+        repo: &str,
+        name: &str,
+    ) -> Result<(skills_sh::DownloadResponse, Arc<SkillCopy>)> {
+        let base = &self.inner.endpoints.skills_sh;
+        let download = skills_sh::download(&self.inner.http, base, owner, repo, name).await?;
+        let copy = Arc::new(SkillCopy::of(&download));
+        let mut copies = self.inner.copies.lock().unwrap_or_else(|e| e.into_inner());
+        copies.insert([owner, repo, name].map(str::to_owned), copy.clone());
+        Ok((download, copy))
+    }
+
+    /// What skills.sh has of a skill. `None` when there is nothing to compare with.
+    async fn copy(&self, owner: &str, repo: &str, name: &str) -> Option<Arc<SkillCopy>> {
+        let known = {
+            let mut copies = self.inner.copies.lock().unwrap_or_else(|e| e.into_inner());
+            copies.get(&[owner, repo, name].map(str::to_owned))
+        };
+        match known {
+            Some(copy) => Some(copy),
+            None => Some(self.download_copy(owner, repo, name).await.ok()?.1),
+        }
     }
 
     #[cfg(test)]
     async fn audits(&self, skill: &SkillRef) -> Result<Vec<Audit>> {
-        let package = self.cached_package(skill);
-        let skill_md = match package.as_ref().and_then(find_package_skill_md) {
-            Some(text) => text.to_owned(),
-            None if skill.registry == Registry::Github => {
+        let contents = match (self.cached_package(skill), skill.registry) {
+            (Some(package), _) => Contents::of(&package),
+            (None, Registry::Github) => {
                 let (owner, repo, git_ref) = parse_github_source(&skill.source)?;
-                github::fetch_skill_md(
-                    &self.inner.http,
-                    &self.inner.endpoints,
-                    &self.inner.trees,
-                    owner,
-                    repo,
-                    git_ref.unwrap_or("HEAD"),
-                    &skill.slug,
-                )
-                .await?
+                let git_ref = git_ref.unwrap_or("HEAD");
+                self.detail_github_from_tree(owner, repo, git_ref, &skill.slug)
+                    .await?
             }
-            None => String::new(),
+            (None, _) => Contents {
+                skill_md: Some(String::new()),
+                files: Vec::new(),
+                hashes: Vec::new(),
+                complete: true,
+            },
         };
-        self.ratings(skill, Some(&skill_md)).await
+        Ok(self.ratings(skill, &contents).await?.audits)
     }
 
     pub async fn fetch(&self, skill: &SkillRef) -> Result<SkillPackage> {
@@ -873,16 +945,10 @@ impl RegistryClient {
                 repo,
                 "HEAD",
             ),
-            skills_sh::download(
-                &self.inner.http,
-                &self.inner.endpoints.skills_sh,
-                owner,
-                repo,
-                &skill.slug,
-            )
+            self.download_copy(owner, repo, &skill.slug)
         );
 
-        let dl = dl_res.ok();
+        let (dl, copy) = dl_res.ok().unzip();
         let tree = match tree_res {
             Ok(tree) => tree,
             Err(err @ (SkillError::RateLimited(_) | SkillError::Other(_))) => {
@@ -894,11 +960,6 @@ impl RegistryClient {
             Err(err) => return Err(err),
         };
 
-        let skill_md_bytes = dl
-            .as_ref()
-            .and_then(|d| skills_sh::find_skill_md(&d.files))
-            .map(|f| f.contents.as_bytes());
-
         let folder = github::find_skill_folder(
             &self.inner.http,
             &self.inner.endpoints,
@@ -906,7 +967,7 @@ impl RegistryClient {
             owner,
             repo,
             &skill.slug,
-            skill_md_bytes,
+            copy.as_deref(),
         )
         .await?;
 
@@ -937,6 +998,10 @@ impl RegistryClient {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         for item in items {
+            if item.flagged {
+                let mut flagged = self.inner.flagged.lock().unwrap_or_else(|e| e.into_inner());
+                flagged.insert(flag_key(&item.skill.source, &item.skill.slug));
+            }
             if item.skill.registry != Registry::SkillsSh {
                 continue;
             }
@@ -954,7 +1019,6 @@ impl RegistryClient {
                     installs,
                     official: existing.official || item.official,
                     from_popular: existing.from_popular || from_popular,
-                    flagged: existing.flagged || item.flagged,
                 },
             );
         }
@@ -998,18 +1062,28 @@ fn github_folder_name(repo: &str, slug: &str) -> String {
     }
 }
 
-fn package_parts(pkg: &SkillPackage) -> (Option<String>, Vec<FileInfo>, bool) {
-    let md = find_package_skill_md(pkg).map(str::to_owned);
-    let files = pkg
-        .files
-        .iter()
-        .map(|f| FileInfo {
-            path: f.path.clone(),
-            size: Some(f.bytes.len() as u64),
-            executable: f.executable,
-        })
-        .collect();
-    (md, files, pkg.complete)
+/// The page of a skill that a person can open in a browser.
+pub fn page_url(skill: &SkillRef) -> String {
+    match skill.registry {
+        Registry::SkillsSh => skills_sh::skill_url(&skill.source, &skill.slug),
+        Registry::ClawHub => claw_hub::skill_url(&skill.source, &skill.slug),
+        Registry::Github => match parse_github_source(&skill.source) {
+            Ok((owner, repo, git_ref)) => github::skill_url(owner, repo, git_ref, &skill.slug),
+            Err(_) => format!("https://github.com/{}", skill.source),
+        },
+    }
+}
+
+fn clawhub_warning() -> Audit {
+    Audit {
+        provider: "ClawHub".into(),
+        risk: Risk::Critical,
+    }
+}
+
+/// Directories do not agree on capitals.
+fn flag_key(source: &str, name: &str) -> [String; 2] {
+    [source.to_lowercase(), name.to_lowercase()]
 }
 
 fn package_from_skills_sh_download(dl: skills_sh::DownloadResponse) -> Result<SkillPackage> {

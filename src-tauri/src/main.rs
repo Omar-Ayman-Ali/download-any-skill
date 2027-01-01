@@ -65,10 +65,11 @@ async fn install(
     replace: bool,
     accept_risk: bool,
 ) -> Result<InstallReport> {
-    let (package, audits) = client.fetch_rated(&skill).await?;
+    let (package, ratings) = client.fetch_rated(&skill).await?;
     if !accept_risk {
-        let audits = audits
-            .map_err(|_| SkillError::Risky("Could not check whether this skill is safe.".into()))?;
+        let audits = ratings
+            .map_err(|_| SkillError::Risky("Could not check whether this skill is safe.".into()))?
+            .audits;
         if let Some(audit) = audits.iter().find(|audit| audit.risk == Risk::Unknown) {
             return Err(SkillError::Risky(format!(
                 "Could not read the safety rating by {}.",

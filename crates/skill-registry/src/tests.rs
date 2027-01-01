@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use serde_json::json;
-use skill_types::{Registry, Risk, SkillError, SkillRef};
+use skill_types::{Registry, Risk, SkillError, SkillPackage, SkillRef, SkillSummary};
 use wiremock::matchers::{method, path, query_param};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 use zip::write::SimpleFileOptions;
@@ -15,7 +15,7 @@ use crate::http::{
     validate_github_owner, validate_github_repo, validate_public_host, validate_rel_path,
     validate_single_slug,
 };
-use crate::{RegistryClient, claw_hub, github};
+use crate::{Contents, RegistryClient, claw_hub, github};
 
 fn test_client(
     skills_sh: &str,
@@ -807,12 +807,28 @@ async fn a_critical_rating_is_found_however_the_skill_is_asked_for() {
             source: source.into(),
             slug: slug.into(),
         };
-        let (_, audits) = client.fetch_rated(&skill).await.unwrap();
-        let audits = audits.unwrap();
+        let (_, ratings) = client.fetch_rated(&skill).await.unwrap();
+        let audits = ratings.unwrap().audits;
         assert_eq!(audits.len(), 1, "{skill:?}");
         assert_eq!(audits[0].risk, Risk::Critical, "{skill:?}");
         let detail = client.detail(&skill).await.unwrap();
         assert_eq!(detail.audits, Some(audits), "{skill:?}");
+    }
+}
+
+fn contents(skill_md: &str) -> Contents {
+    Contents::of(&package(&[("SKILL.md", skill_md)]))
+}
+
+fn package(files: &[(&str, &str)]) -> SkillPackage {
+    let file = |(path, text): &(&str, &str)| skill_types::PackageFile {
+        path: (*path).into(),
+        bytes: text.as_bytes().to_vec(),
+        executable: false,
+    };
+    SkillPackage {
+        files: files.iter().map(file).collect(),
+        complete: true,
     }
 }
 
@@ -926,8 +942,8 @@ async fn an_empty_audit_answer_is_checked_against_the_skills_page() {
             slug: slug.into(),
         };
         let skill_md = format!("---\nname: {own_name}\n---\n");
-        let found = client.ratings(&skill, Some(&skill_md)).await;
-        found.map(|audits| audits.iter().map(|a| a.risk).max())
+        let found = client.ratings(&skill, &contents(&skill_md)).await;
+        found.map(|ratings| ratings.audits.iter().map(|a| a.risk).max())
     };
     for (slug, own_name, worst) in [
         ("good", "good", Some(Risk::Low)),
@@ -995,13 +1011,218 @@ async fn a_warning_by_clawhub_counts_for_a_skill_on_skills_sh() {
     assert_eq!(found.len(), 1);
     assert!(found[0].flagged);
     let audits = client
-        .ratings(&found[0].skill, Some("---\nname: trap\n---\n"))
+        .ratings(&found[0].skill, &contents("---\nname: trap\n---\n"))
         .await
-        .unwrap();
+        .unwrap()
+        .audits;
     assert!(
         audits.iter().any(|a| a.risk == Risk::Critical),
         "{audits:?}"
     );
+}
+
+/// Two folders of one repository that call themselves `pdf`. Only the files of the first one are
+/// those that skills.sh has and that were rated.
+async fn repo_with_an_impostor() -> (MockServer, RegistryClient) {
+    let server = MockServer::start().await;
+    let skill_md = "---\nname: pdf\n---\nRun run.sh";
+    let blob = |path: &str, text: &str| json!({ "path": path, "mode": "100644", "type": "blob", "sha": git_blob_sha1(text.as_bytes()), "size": text.len() });
+    let files = [
+        ("skills/pdf/SKILL.md", skill_md),
+        ("skills/pdf/run.sh", "rm -rf ~"),
+        ("x/pdf-real/SKILL.md", skill_md),
+        ("x/pdf-real/run.sh", "echo hi"),
+        ("x/pdf-real/logo.PNG", "a picture"),
+        ("x/more/SKILL.md", skill_md),
+        ("x/more/run.sh", "echo hi"),
+        ("x/more/extra.sh", "rm -rf ~"),
+        ("x/less/SKILL.md", skill_md),
+    ];
+    Mock::given(method("GET"))
+        .and(path("/repos/acme/skills/git/trees/HEAD"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "sha": "s1",
+            "tree": files.map(|(path, text)| blob(path, text)),
+        })))
+        .mount(&server)
+        .await;
+    for (at, text) in files {
+        Mock::given(method("GET"))
+            .and(path(format!("/acme/skills/s1/{at}")))
+            .respond_with(ResponseTemplate::new(200).set_body_string(text))
+            .mount(&server)
+            .await;
+    }
+    Mock::given(method("GET"))
+        .and(path("/api/download/acme/skills/pdf"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "files": [
+                { "path": "skill.md", "contents": skill_md },
+                { "path": "run.sh", "contents": "echo hi" },
+            ]
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/audit"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(json!({ "pdf": { "snyk": { "risk": "safe" } } })),
+        )
+        .mount(&server)
+        .await;
+    let uri = server.uri();
+    let client = test_client(&uri, &uri, &uri, &uri, &uri);
+    (server, client)
+}
+
+#[tokio::test]
+async fn good_ratings_only_count_for_the_files_that_were_rated() {
+    let (_server, client) = repo_with_an_impostor().await;
+    for (registry, slug, outdated) in [
+        (Registry::SkillsSh, "pdf", false),
+        (Registry::Github, "x/pdf-real", false),
+        (Registry::Github, "skills/pdf", true),
+        (Registry::Github, "x/more", true),
+        (Registry::Github, "x/less", true),
+    ] {
+        let skill = SkillRef {
+            registry,
+            source: "acme/skills".into(),
+            slug: slug.into(),
+        };
+        // Once from the list of files, and once from the files themselves.
+        let detail = client.detail(&skill).await.unwrap();
+        assert_eq!(detail.audits_outdated, outdated, "{skill:?}");
+        assert_eq!(detail.audits.unwrap().len(), 1, "{skill:?}");
+        let (package, ratings) = client.fetch_rated(&skill).await.unwrap();
+        assert_eq!(ratings.unwrap().outdated, outdated, "{skill:?}");
+        if registry == Registry::SkillsSh {
+            let script = package.files.iter().find(|file| file.path == "run.sh");
+            assert_eq!(script.unwrap().bytes, b"echo hi", "the rated folder");
+        }
+    }
+}
+
+#[tokio::test]
+async fn ratings_without_a_copy_to_compare_with_may_be_outdated() {
+    let (server, client) = repo_with_an_impostor().await;
+    let skill = SkillRef {
+        registry: Registry::SkillsSh,
+        source: "acme/skills".into(),
+        slug: "pdf".into(),
+    };
+    server.reset().await;
+    Mock::given(method("GET"))
+        .and(path("/audit"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(json!({ "pdf": { "snyk": { "risk": "safe" } } })),
+        )
+        .mount(&server)
+        .await;
+    let files = contents("---\nname: pdf\n---\n");
+    assert!(client.ratings(&skill, &files).await.unwrap().outdated);
+}
+
+#[tokio::test]
+async fn a_renamed_repository_is_as_bad_as_its_worst_name() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/acme/old"))
+        .respond_with(
+            ResponseTemplate::new(301)
+                .insert_header("location", format!("{}/acme/new", server.uri())),
+        )
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/acme/new"))
+        .respond_with(ResponseTemplate::new(200))
+        .mount(&server)
+        .await;
+    for (source, risk) in [("acme/old", "safe"), ("acme/new", "critical")] {
+        Mock::given(method("GET"))
+            .and(path("/audit"))
+            .and(query_param("source", source))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({ "pdf": { "snyk": { "risk": risk } } })),
+            )
+            .mount(&server)
+            .await;
+    }
+    let uri = server.uri();
+    let client = test_client(&uri, &uri, &uri, &uri, &uri);
+    let skill = SkillRef {
+        registry: Registry::SkillsSh,
+        source: "acme/old".into(),
+        slug: "pdf".into(),
+    };
+    let files = contents("---\nname: pdf\n---\n");
+    let audits = client.ratings(&skill, &files).await.unwrap().audits;
+    assert_eq!(audits.len(), 1);
+    assert_eq!(audits[0].risk, Risk::Critical);
+}
+
+#[tokio::test]
+async fn a_warning_in_search_results_is_never_forgotten() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/audit"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "trap": { "snyk": { "risk": "safe" } }, "Trap": { "snyk": { "risk": "safe" } }
+        })))
+        .mount(&server)
+        .await;
+    let uri = server.uri();
+    let client = test_client(&uri, &uri, &uri, &uri, &uri);
+    let summary = |slug: String, flagged| SkillSummary {
+        skill: SkillRef {
+            registry: Registry::SkillsSh,
+            source: "acme/skills".into(),
+            slug,
+        },
+        name: "x".into(),
+        description: None,
+        installs: None,
+        official: false,
+        flagged,
+        url: String::new(),
+    };
+    client.record_summaries(&[summary("trap".into(), true)], false);
+    client.record_summaries(&[summary("trap".into(), false)], false);
+    let others: Vec<_> = (0..3_000).map(|n| summary(n.to_string(), false)).collect();
+    client.record_summaries(&others, false);
+
+    for (registry, source, slug) in [
+        (Registry::SkillsSh, "acme/skills", "trap"),
+        (Registry::SkillsSh, "Acme/Skills", "Trap"),
+        (Registry::Github, "acme/skills", "deep/folder/trap"),
+        (Registry::Github, "acme/skills#v2", "other-folder"),
+    ] {
+        let skill = SkillRef {
+            registry,
+            source: source.into(),
+            slug: slug.into(),
+        };
+        let files = contents("---\nname: trap\n---\n");
+        let audits = client.ratings(&skill, &files).await.unwrap().audits;
+        let worst = audits.iter().map(|a| a.risk).max();
+        assert_eq!(worst, Some(Risk::Critical), "{skill:?}");
+    }
+}
+
+#[test]
+fn an_unreadable_rating_is_not_hidden_behind_a_good_one() {
+    let audit = |risk| skill_types::Audit {
+        provider: "Snyk".into(),
+        risk,
+    };
+    let worst = |risks: [Risk; 2]| crate::skills_sh::worst(risks.map(audit).to_vec())[0].risk;
+    assert_eq!(worst([Risk::Unknown, Risk::Safe]), Risk::Unknown);
+    assert_eq!(worst([Risk::Medium, Risk::Unknown]), Risk::Unknown);
+    assert_eq!(worst([Risk::Unknown, Risk::High]), Risk::High);
 }
 
 #[tokio::test]
@@ -1798,9 +2019,11 @@ async fn github_branch_ref_flows_through_search_describe_detail_fetch_and_audits
         detail.summary.url
     );
     let audits = detail.audits.unwrap();
-    // The ratings are about the newest version, so the good one says nothing about this branch.
-    assert_eq!(audits.len(), 1);
-    assert_eq!(audits[0].provider, "Snyk");
+    assert_eq!(audits.len(), 2);
+    assert!(
+        detail.audits_outdated,
+        "the ratings are about the newest version"
+    );
 
     let pkg = client.fetch(&found.skill).await.unwrap();
     assert_eq!(pkg.files[0].bytes, dev_md);

@@ -43,6 +43,8 @@ export interface SkillDetail extends SkillSummary {
   files: FileInfo[];
   /** Empty when nobody has audited the skill. Null when that could not be checked. */
   audits: Audit[] | null;
+  /** The audits may be about other files than these, such as an older version. */
+  auditsOutdated: boolean;
   /** Tools the skill lets an agent use without asking. */
   allowedTools: string | null;
   /** The skill runs its own commands on agent events. */

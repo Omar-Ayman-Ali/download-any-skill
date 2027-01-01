@@ -94,14 +94,21 @@ what an agent installed when it gets the focus.
 
 - Four tools: search, read, install, list. It cannot remove a skill, or replace one that someone made or changed.
   Those need a person, and the app has them.
-- What a skill says is a stranger's text in front of an agent, so every answer with such text says so, and names
-  and descriptions are cut to one line of a sane length. File names in error messages are, too.
+- What a skill says is a stranger's text in front of an agent, so every answer with such text says so. Names and
+  descriptions are cut to one line of a sane length, without invisible characters. File names in error messages
+  are, too.
 - An agent can only name skills that came up in its search. That one rule ends a whole family of tricks: other
-  capitals, old repository names, paths, and addresses that a skill's text asks it to open.
+  capitals, old repository names, paths, and addresses that a skill's text asks it to open. A text can still ask
+  an agent to search for a certain repository, so everything below has to hold for any skill.
+- `read_skill` shows the files that would be installed, not what a directory shows of them. A website can answer
+  differently each time, so the server remembers what was read and says when something else would be installed.
 - Nobody sees the Safety section when an agent installs, so the rules are stricter than in the window. Critical
   and unchecked skills are refused. For everything else that a person should know, the first call answers with all
-  reasons and a code, and the second call needs that code. It is made from the files, the reasons and a secret of
+  reasons, and the second call has to repeat them in `confirm` with a code. An agent that asks before it calls a
+  tool then shows the person the reasons themselves. The code is made from the files, the reasons and a secret of
   this process, so a yes cannot be used for anything else, and no text can contain it.
+- The reasons are in the app's own words only, even the names of tools. Otherwise a skill could write into the one
+  place that a person reads.
 - Some agents start servers without the user's own environment. Where `XDG_DATA_HOME` is set, pass it on, or the
   server keeps its own settings and list.
 - An installed skill is often needed right away, so the answer says where its `SKILL.md` is.
@@ -141,9 +148,15 @@ Skills are instructions and scripts from strangers.
   first, then ask about what came. `fetch_rated` is the only way to get something to install.
 - The audit service sometimes answers that it has nothing while skills.sh shows ratings, even critical ones. Only
   believe it when the skill's page says the same.
-- Agents read headers with other YAML parsers. When a header is not plain (tags, merge keys, odd line breaks, a
-  parse error, more than 16 kB), expect hooks as soon as the word is in it. Huge ones are not parsed at all: that
-  takes minutes.
+- Ratings go by name, and anyone can give a folder any name. So `SkillCopy` compares the files with those that
+  skills.sh has of the rated skill, which are the repository's own except for pictures and fonts. About one in six
+  popular skills has changed since skills.sh last looked. That is worth a word, not a refusal. skills.sh does not
+  say which files a rating was made from, so a rating can still be older than its copy.
+- ClawHub warns about skills from skills.sh only in its search results. Remember that until the app closes.
+- Agents read headers with other YAML parsers. Many real headers are broken by a colon in the description, so
+  those are read as if the text had quotes. When a header is still not plain (tags, merge keys, odd line breaks,
+  more than 16 kB), expect hooks and any tool. Measured on 878 real skills: none was taken for a bad one. Huge
+  headers are not parsed at all: that takes minutes.
 - Show audit results, the tools a skill pre-approves, and whether it has hooks. Only a `critical` result, or
   audits that could not be checked, adds a confirmation, so normal installs stay one click.
 
