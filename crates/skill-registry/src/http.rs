@@ -106,6 +106,21 @@ impl HttpClient {
             .await
     }
 
+    /// `None` when there is no such page, or when the server takes the address for a mistake.
+    /// Any other trouble stays an error.
+    pub(crate) async fn get_page(&self, url: &str, max_bytes: u64) -> Result<Option<Vec<u8>>> {
+        let response = send(&self.client, url, DOWNLOAD_TIMEOUT).await?;
+        if matches!(
+            response.status(),
+            StatusCode::NOT_FOUND | StatusCode::BAD_REQUEST
+        ) {
+            return Ok(None);
+        }
+        read_bytes_limited(check_status(response)?, max_bytes, None)
+            .await
+            .map(Some)
+    }
+
     pub(crate) async fn get_json<T: DeserializeOwned>(
         &self,
         url: &str,
@@ -281,12 +296,15 @@ pub(crate) async fn download_files(
 }
 
 async fn send_checked(client: &Client, url: &str, timeout: Duration) -> Result<Response> {
-    let response = client
-        .get(url)
-        .timeout(timeout)
-        .send()
-        .await
-        .map_err(map_request_error)?;
+    check_status(send(client, url, timeout).await?)
+}
+
+async fn send(client: &Client, url: &str, timeout: Duration) -> Result<Response> {
+    let request = client.get(url).timeout(timeout);
+    request.send().await.map_err(map_request_error)
+}
+
+fn check_status(response: Response) -> Result<Response> {
     let status = response.status();
     if status.is_success() {
         return Ok(response);
@@ -367,6 +385,23 @@ pub(crate) fn percent_encode(input: &str) -> String {
         }
     }
     out
+}
+
+pub(crate) fn percent_decode(input: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity(input.len());
+    let mut rest = input.as_bytes();
+    while let [first, tail @ ..] = rest {
+        let code = hex_byte(tail).filter(|_| *first == b'%');
+        out.push(code.unwrap_or(*first));
+        rest = if code.is_some() { &tail[2..] } else { tail };
+    }
+    out
+}
+
+/// The byte that two hexadecimal digits stand for.
+fn hex_byte(digits: &[u8]) -> Option<u8> {
+    let digit = |at: usize| char::from(*digits.get(at)?).to_digit(16);
+    u8::try_from(digit(0)? * 16 + digit(1)?).ok()
 }
 
 pub(crate) fn encode_path(path: &str) -> String {

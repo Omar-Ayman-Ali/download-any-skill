@@ -122,6 +122,19 @@ fn is_invisible(c: char) -> bool {
         | '\u{e0000}'..='\u{e0fff}')
 }
 
+/// A path with everything invisible in it spelled out, so that no two files look the same.
+pub(crate) fn shown_path(path: &str) -> String {
+    let mut shown = String::with_capacity(path.len());
+    for c in path.chars() {
+        if is_invisible(c) || is_line_break(c) {
+            shown.extend(c.escape_unicode());
+        } else {
+            shown.push(c);
+        }
+    }
+    one_line(&shown, MAX_DESCRIPTION_CHARS)
+}
+
 /// Whether a name can be handed to an agent as it is. Names have to stay exact, so they cannot be
 /// cut or cleaned.
 pub(crate) fn is_tidy(name: &str) -> bool {
@@ -615,7 +628,7 @@ impl SkillMcpServer {
         let (instructions, instructions_cut) = cut_instructions(body, MAX_INSTRUCTION_CHARS);
         let files = package.files.iter().take(MAX_LISTED_FILES);
         let files = files.map(|file| FileInfo {
-            path: one_line(&file.path, MAX_ID_BYTES),
+            path: shown_path(&file.path),
             size: Some(file.bytes.len() as u64),
             executable: file.executable,
         });
@@ -680,7 +693,7 @@ impl SkillMcpServer {
             Err(message) => return tool_err(message),
         };
         if self.has_read_other_files(&skill_ref, &package) {
-            told.push("Its files changed after the agent read them.".into());
+            told.push("Its files were not the same each time the agent looked at them.".into());
         }
         if !told.is_empty() {
             let yes = self.yes(&skill_ref, &package, &told);
@@ -772,7 +785,8 @@ impl SkillMcpServer {
             Err(err) => return tool_err(err.to_string()),
         };
         self.has_read(skill, &package);
-        let Some(file) = package.files.iter().find(|file| file.path == path) else {
+        let mut files = package.files.iter();
+        let Some(file) = files.find(|file| shown_path(&file.path) == path) else {
             return tool_err("This skill has no such file. Copy the path from its list of files.");
         };
         let Ok(text) = std::str::from_utf8(&file.bytes) else {
@@ -783,7 +797,7 @@ impl SkillMcpServer {
         };
         let (text, text_cut) = cut_instructions(text, MAX_INSTRUCTION_CHARS);
         tool_ok(FileOutput {
-            path: one_line(path, MAX_DESCRIPTION_CHARS),
+            path: path.to_owned(),
             text: text.to_owned(),
             text_cut,
             note: UNTRUSTED_NOTE,

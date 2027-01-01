@@ -25,7 +25,7 @@ An agent that uses the app as an MCP server gets less than a person does, becaus
 
 - It can only read and install what came up in its own search, exactly as listed. So no text can send it straight to another spelling, another repository or a website. A text can still talk an agent into searching for something, and that search goes to skills.sh, ClawHub and GitHub.
 - It cannot install a skill that is rated critical, or whose ratings could not be loaded.
-- Nothing is installed yet when a skill is rated high, when ratings are missing, unreadable or may be for other files, when it comes from a branch or commit, when it has hooks, when it may use tools without asking that do more than look, or when its files changed after the agent read them. The agent gets all the reasons, in the app's own words. To go on, it has to send them back with a code that only works for the same reasons and the same files.
+- Nothing is installed yet when a skill is rated high, when ratings are missing, unreadable or may be for other files, when it comes from a branch or commit, when it has hooks, when it may use tools without asking that do more than look, or when its files were not the same each time the agent looked at them. The agent gets all the reasons, in the app's own words. To go on, it has to send them back with a code that only works for the same reasons and the same files.
 - The app cannot check that the agent really asked you. So keep your agent's own question before `install_skill` turned on. It shows you the same reasons, in `confirm`.
 - It cannot remove a skill, or replace one that you made or changed.
 
@@ -34,3 +34,5 @@ A way around any of these is a security problem, and so is anything that lets a 
 ## What it cannot do
 
 An installed skill has whatever power your agent gives it. The app cannot tell whether instructions are harmful, and an audit can miss it, or be older than the files that skills.sh has now. Read a skill before you install it.
+
+ClawHub sometimes calls a skill from skills.sh malicious. It says so only in its search results, so the app knows it only when the skill came up in a search of ClawHub.

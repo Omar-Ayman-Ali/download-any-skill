@@ -7,8 +7,8 @@ use skill_types::{Audit, Registry, Result, Risk, SkillError, SkillRef, SkillSumm
 use crate::Endpoints;
 use crate::http::{
     HttpClient, MAX_AUDIT_BYTES, MAX_JSON_BYTES, MAX_TOTAL_BYTES, encode_path, git_blob_sha1,
-    normalize_root_skill_md, percent_encode, split_owner_repo, validate_github_owner,
-    validate_github_repo, validate_public_host, validate_single_slug,
+    normalize_root_skill_md, percent_decode, percent_encode, split_owner_repo,
+    validate_github_owner, validate_github_repo, validate_public_host, validate_single_slug,
 };
 
 #[derive(Deserialize)]
@@ -291,13 +291,12 @@ async fn ratings_page(
     let unreadable = || SkillError::Other("Could not read the safety ratings.".into());
     let base = skills_sh_base.trim_end_matches('/');
     let path = format!("/{owner}/{repo}/{}", percent_encode(name));
-    let page = match http
-        .get_bytes(&format!("{base}{path}"), MAX_JSON_BYTES)
-        .await
-    {
-        Ok(page) => page,
-        Err(SkillError::NotFound(_)) => return Ok(None),
-        Err(err) => return Err(err),
+    // skills.sh calls a name with letters like 公 a mistake: it has no pages for those.
+    let Some(page) = http
+        .get_page(&format!("{base}{path}"), MAX_JSON_BYTES)
+        .await?
+    else {
+        return Ok(None);
     };
     let page = String::from_utf8_lossy(&page);
 
@@ -306,7 +305,7 @@ async fn ratings_page(
     let is_this_skill = address
         .split_once("://")
         .and_then(|(_, rest)| rest.find('/').map(|at| &rest[at..]))
-        .is_some_and(|there| there.eq_ignore_ascii_case(&path));
+        .is_some_and(|there| is_same_path(there, &path));
     if !is_this_skill {
         return Err(unreadable());
     }
@@ -327,7 +326,7 @@ async fn ratings_page(
     for card in cards.split("href=\"").skip(1) {
         let (link, card) = card.split_once('"').ok_or_else(unreadable)?;
         let (skill, provider) = link.split_once("/security/").ok_or_else(unreadable)?;
-        if !skill.eq_ignore_ascii_case(&path) {
+        if !is_same_path(skill, &path) {
             return Err(unreadable());
         }
         let badge = card
@@ -368,6 +367,22 @@ async fn ratings_page(
         name: name.to_owned(),
         audits,
     }))
+}
+
+/// The page writes some characters in another way than we do: `(` for `%28` and `&amp;` for `&`.
+fn is_same_path(on_page: &str, ours: &str) -> bool {
+    let mut on_page = on_page.to_owned();
+    for (entity, text) in [
+        ("&#x27;", "'"),
+        ("&#39;", "'"),
+        ("&quot;", "\""),
+        ("&lt;", "<"),
+        ("&gt;", ">"),
+        ("&amp;", "&"),
+    ] {
+        on_page = on_page.replace(entity, text);
+    }
+    percent_decode(&on_page).eq_ignore_ascii_case(&percent_decode(ours))
 }
 
 fn between<'a>(text: &'a str, start: &str, end: &str) -> Option<&'a str> {

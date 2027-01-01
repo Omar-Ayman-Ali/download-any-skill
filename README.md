@@ -114,7 +114,7 @@ An agent can do less than you can in the app:
 
 - It can only read and install skills that came up in its own search.
 - It cannot install a skill that is rated critical, or whose ratings could not be loaded.
-- When a skill is rated high, has no rating, or can do things without asking, the agent gets the reasons first and has to bring your yes. The yes only counts for those reasons and those exact files.
+- When a skill is rated high, has no readable rating, comes from a branch or commit, can do things without asking, or has changed since it was rated or read, the agent gets the reasons first and has to bring your yes. The yes only counts for those reasons and those exact files.
 - It cannot remove a skill, or replace one that you made or changed.
 
 ## Is it safe?

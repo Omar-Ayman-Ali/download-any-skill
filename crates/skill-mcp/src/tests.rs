@@ -9,7 +9,9 @@ use skill_types::{
 };
 use tempfile::TempDir;
 
-use crate::{SkillMcpServer, concerns, cut_instructions, is_tidy, one_line, risky_tools};
+use crate::{
+    SkillMcpServer, concerns, cut_instructions, is_tidy, one_line, risky_tools, shown_path,
+};
 
 fn temp_server() -> (TempDir, SkillMcpServer, Library) {
     let temp = TempDir::new().unwrap();
@@ -201,6 +203,16 @@ fn a_strangers_text_stays_on_one_line() {
         assert!(!is_tidy(hidden), "{hidden:?}");
     }
     assert!(is_tidy("skills/Übung (v2)"));
+}
+
+#[test]
+fn two_files_never_look_the_same() {
+    assert_eq!(shown_path("scripts/run.sh"), "scripts/run.sh");
+    assert_eq!(
+        shown_path("scripts/ru\u{200b}n.sh"),
+        "scripts/ru\\u{200b}n.sh"
+    );
+    assert_eq!(shown_path("a\nb"), "a\\u{a}b");
 }
 
 #[test]

@@ -96,7 +96,7 @@ what an agent installed when it gets the focus.
   Those need a person, and the app has them.
 - What a skill says is a stranger's text in front of an agent, so every answer with such text says so. Names and
   descriptions are cut to one line of a sane length, without invisible characters. File names in error messages
-  are, too.
+  are, too. In a skill's list of files they are spelled out instead, like `\u{200b}`, so no two look the same.
 - An agent can only name skills that came up in its search. That one rule ends a whole family of tricks: other
   capitals, old repository names, paths, and addresses that a skill's text asks it to open. A text can still ask
   an agent to search for a certain repository, so everything below has to hold for any skill.
@@ -152,7 +152,10 @@ Skills are instructions and scripts from strangers.
   skills.sh has of the rated skill, which are the repository's own except for pictures and fonts. About one in six
   popular skills has changed since skills.sh last looked. That is worth a word, not a refusal. skills.sh does not
   say which files a rating was made from, so a rating can still be older than its copy.
-- ClawHub warns about skills from skills.sh only in its search results. Remember that until the app closes.
+- ClawHub warns about skills from skills.sh only in its search results. Remember that until the app closes. Asking
+  it again before an install does not help: it found none of eight popular skills by name.
+- Ratings are always asked for anew. So downloaded files, and what they are compared with, are kept for ten minutes
+  at most.
 - Agents read headers with other YAML parsers. Many real headers are broken by a colon in the description, so
   those are read as if the text had quotes. When a header is still not plain (tags, merge keys, odd line breaks,
   more than 16 kB, hooks below a broken value), expect hooks and any tool. Compared with Bun, `yaml` and `js-yaml`

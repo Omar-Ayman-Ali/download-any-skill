@@ -16,7 +16,7 @@ use crate::http::{
 
 use crate::skills_sh::SkillCopy;
 
-const TREE_TTL: Duration = Duration::from_secs(10 * 60);
+pub(crate) const TREE_TTL: Duration = Duration::from_secs(10 * 60);
 const GIT_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_SKILL_MD_SCAN: usize = 300;
 const DOWNLOAD_CONCURRENCY: usize = 16;

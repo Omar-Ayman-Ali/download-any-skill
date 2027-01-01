@@ -13,7 +13,7 @@ mod tests;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::pin::pin;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use futures::future::{Either, select};
 use skill_types::{
@@ -110,6 +110,8 @@ pub struct RegistryClient {
     inner: Arc<Inner>,
 }
 
+type CopyCache = BoundedCache<[String; 3], (Instant, Arc<SkillCopy>)>;
+
 struct Inner {
     http: HttpClient,
     endpoints: Endpoints,
@@ -119,8 +121,9 @@ struct Inner {
     describe_flight: SingleFlight<SkillRef, Result<Option<String>>>,
     describe_sem: Arc<Semaphore>,
     package_cache: Mutex<PackageCache>,
-    /// What skills.sh has of the skills that were downloaded last, by owner, repository and name.
-    copies: Mutex<BoundedCache<[String; 3], Arc<SkillCopy>>>,
+    /// What skills.sh has of the skills that were downloaded last, by owner, repository and name,
+    /// and when it was asked.
+    copies: Mutex<CopyCache>,
     /// Source and name of every skill that a search result warned about. ClawHub does that for
     /// skills from skills.sh, too, and says it nowhere else. So nothing is ever taken out.
     flagged: Mutex<HashSet<[String; 2]>>,
@@ -172,10 +175,22 @@ impl<K: Eq + std::hash::Hash + Clone, V: Clone> BoundedCache<K, V> {
     }
 }
 
+/// Ratings are always asked for anew. So what they are compared with must not be old: an author
+/// could replace bad files with good ones, and the new ratings would then count for the bad ones.
+fn is_fresh(since: Instant, now: Instant) -> bool {
+    now.duration_since(since) < github::TREE_TTL
+}
+
 struct PackageCache {
-    map: HashMap<SkillRef, (usize, SkillPackage)>,
+    map: HashMap<SkillRef, CachedPackage>,
     order: VecDeque<SkillRef>,
     total_bytes: usize,
+}
+
+struct CachedPackage {
+    since: Instant,
+    size: usize,
+    package: SkillPackage,
 }
 
 impl PackageCache {
@@ -187,8 +202,12 @@ impl PackageCache {
         }
     }
 
-    fn get(&mut self, key: &SkillRef) -> Option<SkillPackage> {
-        let pkg = self.map.get(key)?.1.clone();
+    fn get(&mut self, key: &SkillRef, now: Instant) -> Option<SkillPackage> {
+        let known = self.map.get(key)?;
+        if !is_fresh(known.since, now) {
+            return None;
+        }
+        let pkg = known.package.clone();
         if let Some(pos) = self.order.iter().position(|k| k == key)
             && let Some(item) = self.order.remove(pos)
         {
@@ -197,7 +216,7 @@ impl PackageCache {
         Some(pkg)
     }
 
-    fn insert(&mut self, key: SkillRef, pkg: SkillPackage) {
+    fn insert(&mut self, key: SkillRef, pkg: SkillPackage, now: Instant) {
         if !pkg.complete {
             return;
         }
@@ -205,8 +224,8 @@ impl PackageCache {
         if size > MAX_PACKAGE_CACHE_BYTES {
             return;
         }
-        if let Some((old_size, _)) = self.map.remove(&key) {
-            self.total_bytes = self.total_bytes.saturating_sub(old_size);
+        if let Some(old) = self.map.remove(&key) {
+            self.total_bytes = self.total_bytes.saturating_sub(old.size);
             if let Some(pos) = self.order.iter().position(|k| k == &key) {
                 self.order.remove(pos);
             }
@@ -217,13 +236,18 @@ impl PackageCache {
             let Some(oldest) = self.order.pop_front() else {
                 break;
             };
-            if let Some((old_size, _)) = self.map.remove(&oldest) {
-                self.total_bytes = self.total_bytes.saturating_sub(old_size);
+            if let Some(old) = self.map.remove(&oldest) {
+                self.total_bytes = self.total_bytes.saturating_sub(old.size);
             }
         }
         self.total_bytes = self.total_bytes.saturating_add(size);
         self.order.push_back(key.clone());
-        self.map.insert(key, (size, pkg));
+        let package = CachedPackage {
+            since: now,
+            size,
+            package: pkg,
+        };
+        self.map.insert(key, package);
     }
 }
 
@@ -832,7 +856,8 @@ impl RegistryClient {
         let download = skills_sh::download(&self.inner.http, base, owner, repo, name).await?;
         let copy = Arc::new(SkillCopy::of(&download));
         let mut copies = self.inner.copies.lock().unwrap_or_else(|e| e.into_inner());
-        copies.insert([owner, repo, name].map(str::to_owned), copy.clone());
+        let key = [owner, repo, name].map(str::to_owned);
+        copies.insert(key, (Instant::now(), copy.clone()));
         Ok((download, copy))
     }
 
@@ -843,8 +868,8 @@ impl RegistryClient {
             copies.get(&[owner, repo, name].map(str::to_owned))
         };
         match known {
-            Some(copy) => Some(copy),
-            None => Some(self.download_copy(owner, repo, name).await.ok()?.1),
+            Some((since, copy)) if is_fresh(since, Instant::now()) => Some(copy),
+            _ => Some(self.download_copy(owner, repo, name).await.ok()?.1),
         }
     }
 
@@ -923,7 +948,7 @@ impl RegistryClient {
             .package_cache
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        cache.insert(skill.clone(), pkg.clone());
+        cache.insert(skill.clone(), pkg.clone(), Instant::now());
     }
 
     async fn fetch_skills_sh(&self, skill: &SkillRef) -> Result<SkillPackage> {
@@ -988,7 +1013,7 @@ impl RegistryClient {
             .package_cache
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        cache.get(skill)
+        cache.get(skill, Instant::now())
     }
 
     fn record_summaries(&self, items: &[SkillSummary], from_popular: bool) {

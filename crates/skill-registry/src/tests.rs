@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use serde_json::json;
 use skill_types::{Registry, Risk, SkillError, SkillPackage, SkillRef, SkillSummary};
-use wiremock::matchers::{method, path, query_param};
+use wiremock::matchers::{method, path, path_regex, query_param};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipWriter};
@@ -1210,6 +1210,98 @@ async fn a_warning_in_search_results_is_never_forgotten() {
         let audits = client.ratings(&skill, &files).await.unwrap().audits;
         let worst = audits.iter().map(|a| a.risk).max();
         assert_eq!(worst, Some(Risk::Critical), "{skill:?}");
+    }
+}
+
+#[test]
+fn a_download_is_not_kept_for_long() {
+    let now = std::time::Instant::now();
+    let skill = SkillRef {
+        registry: Registry::SkillsSh,
+        source: "acme/skills".into(),
+        slug: "pdf".into(),
+    };
+    let mut cache = crate::PackageCache::new();
+    cache.insert(skill.clone(), package(&[("SKILL.md", "a")]), now);
+    let minutes = |n: u64| now + std::time::Duration::from_secs(n * 60);
+    assert!(cache.get(&skill, minutes(9)).is_some());
+    assert!(cache.get(&skill, minutes(11)).is_none());
+    cache.insert(skill.clone(), package(&[("SKILL.md", "b")]), minutes(11));
+    assert!(cache.get(&skill, minutes(12)).is_some());
+}
+
+#[tokio::test]
+async fn names_with_unusual_characters_have_ratings_too() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/audit"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
+        .mount(&server)
+        .await;
+    for (at, on_page) in [
+        ("/acme/skills/PDF (fast)", "/acme/skills/PDF%20(fast)"),
+        (
+            "/acme/skills/Bob's & Co",
+            "/acme/skills/Bob&#x27;s%20&amp;%20Co",
+        ),
+    ] {
+        Mock::given(method("GET"))
+            .and(path(
+                at.replace(' ', "%20")
+                    .replace('(', "%28")
+                    .replace(')', "%29")
+                    .replace('\'', "%27")
+                    .replace('&', "%26"),
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_string(skills_sh_page(
+                on_page,
+                "",
+                &[("snyk", "Pass")],
+            )))
+            .mount(&server)
+            .await;
+    }
+    let missing = r#"<link rel="canonical" href="https://www.skills.sh/acme/skills/NAME"/><h1>NAME isn’t available in this repository.</h1>"#;
+    for name in ["folder", "pdf-fast-", "bob-s-co", "-"] {
+        Mock::given(method("GET"))
+            .and(path(format!("/acme/skills/{name}")))
+            .respond_with(ResponseTemplate::new(200).set_body_string(missing.replace("NAME", name)))
+            .mount(&server)
+            .await;
+    }
+    Mock::given(method("GET"))
+        .and(path_regex("^/acme/skills/%"))
+        .respond_with(ResponseTemplate::new(400))
+        .with_priority(200)
+        .mount(&server)
+        .await;
+    let uri = server.uri();
+    let client = test_client(&uri, &uri, &uri, &uri, &uri);
+    let skill = SkillRef {
+        registry: Registry::SkillsSh,
+        source: "acme/skills".into(),
+        slug: "folder".into(),
+    };
+    for (name, rated) in [
+        ("PDF (fast)", true),
+        ("Bob's & Co", true),
+        ("公众号", false),
+    ] {
+        let files = contents(&format!("---\nname: \"{name}\"\n---\n"));
+        let ratings = client.ratings(&skill, &files).await;
+        assert_eq!(ratings.unwrap().audits.len(), usize::from(rated), "{name}");
+    }
+    for (name, encoded) in [
+        ("broken", "broken".to_owned()),
+        ("错误", crate::http::percent_encode("错误")),
+    ] {
+        Mock::given(method("GET"))
+            .and(path(format!("/acme/skills/{encoded}")))
+            .respond_with(ResponseTemplate::new(500))
+            .mount(&server)
+            .await;
+        let files = contents(&format!("---\nname: \"{name}\"\n---\n"));
+        assert!(client.ratings(&skill, &files).await.is_err(), "{name}");
     }
 }
 
