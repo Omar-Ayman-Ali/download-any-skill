@@ -11,6 +11,7 @@ on:
     paths:
       - .github/workflows/release.yml
       - scripts/licenses.mjs
+      - scripts/check-mcp.sh
       - src-tauri/Cargo.toml
       - src-tauri/tauri.conf.json
 
@@ -113,6 +114,8 @@ jobs:
             kill "$pid"
             sleep 2
           }
+          env -u DISPLAY scripts/check-mcp.sh /usr/bin/download-any-skill
+          env -u DISPLAY scripts/check-mcp.sh installers/*.AppImage
           start deb /usr/bin/download-any-skill
           start appimage installers/*.AppImage
 
@@ -127,6 +130,7 @@ jobs:
             powershell -Command 'Start-Process -Wait (Get-Item installers\*-setup.exe) /S'
             app="$LOCALAPPDATA/Download Any Skill/download-any-skill.exe"
           fi
+          scripts/check-mcp.sh "$app"
           "$app" & pid=$!
           sleep 25
           if [ "$RUNNER_OS" = macOS ]; then

@@ -11,6 +11,7 @@ license = "MIT"
 skill-types = { path = "crates/skill-types" }
 skill-registry = { path = "crates/skill-registry" }
 skill-library = { path = "crates/skill-library" }
+skill-mcp = { path = "crates/skill-mcp" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 serde_yaml_ng = "0.10"

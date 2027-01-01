@@ -35,6 +35,7 @@ Facts that shape the design:
 crates/skill-types      shared types
 crates/skill-registry   network only: search, detail, fetch
 crates/skill-library    disk only: list, install, remove
+crates/skill-mcp        the same for agents, over MCP
 src-tauri               thin commands joining the two
 src/                    React UI
   lib, styles, ui       contract, tokens, primitives
@@ -84,6 +85,19 @@ A directory takes 0.5 to 2 s to answer, sometimes 6 s. So results come in stages
   ([docs](https://antigravity.google/docs/skills.md)).
 - T3 Code has no folder of its own. It runs Claude Code, Codex or Antigravity, which read theirs, so it
   installs into all three. It gets no filter or badge in My skills for the same reason.
+
+## For agents
+
+`download-any-skill mcp` starts an MCP server on stdin and stdout instead of a window. It is the same program, so
+every download includes it, and it uses the same settings and the same lock as an open window. The window shows
+what an agent installed when it gets the focus.
+
+- Four tools: search, read, install, list. No replace and no remove. Those need a person, and the app has them.
+- What a skill says is a stranger's text in front of an agent, so `read_skill` labels it as such.
+- Nobody sees the Safety section when an agent installs, so the rules are stricter than in the window. Critical
+  and unchecked skills are refused. A high rating or hooks need `user_accepted_risk`, which the agent may only
+  set after asking.
+- An installed skill is often needed right away, so the answer says where its `SKILL.md` is.
 
 ## Motion
 

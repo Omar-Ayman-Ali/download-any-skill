@@ -32,6 +32,7 @@ It works with Claude Code, Codex, Antigravity, T3 Code and any tool that reads `
 - **Search everything.** [skills.sh](https://skills.sh) and [ClawHub](https://clawhub.ai) are searched together. Paste a GitHub link or `owner/repo` to get skills that neither one lists.
 - **Browse.** 20 categories, from web apps to marketing, each with its own topics.
 - **Look before you install.** Read a skill's instructions and its security audits, and see which files it has and what it may do without asking you. Open its source to read the scripts.
+- **Let your agent do it.** The app is also an [MCP server](#let-your-agent-find-skills), so an agent can find and install the skill it needs.
 - **See what you have.** My skills lists every skill in [the folders below](#where-skills-go), including ones you did not install here. Removing one moves it to the Trash.
 
 ## Install
@@ -78,13 +79,46 @@ Pick your tools in Settings. Claude Code is on from the start.
 
 An Antigravity CLI that is already open needs `/skills reload` or a new conversation to see a new skill.
 
+## Let your agent find skills
+
+The app is also an MCP server. Once it is connected, you can say "find a skill for filling in PDF forms and use it", and your agent searches, reads the skill and installs it. The window does not have to be open.
+
+Connect it once, with the command for your agent:
+
+```bash
+claude mcp add --scope user download-any-skill -- download-any-skill mcp   # Claude Code
+codex mcp add download-any-skill -- download-any-skill mcp                 # Codex
+agy mcp add download-any-skill download-any-skill mcp                       # Antigravity
+```
+
+In T3 Code and other tools, add a server with the command `download-any-skill` and the argument `mcp`.
+
+The `.deb` and `.rpm` put that command on your path. With the other downloads, put the full path in place of the second `download-any-skill`:
+
+| Download | Path |
+| --- | --- |
+| AppImage | Where you keep the `.AppImage` file |
+| macOS | `"/Applications/Download Any Skill.app/Contents/MacOS/download-any-skill"` |
+| Windows | `"C:\Users\<you>\AppData\Local\Download Any Skill\download-any-skill.exe"` |
+
+Your agent gets four tools:
+
+| Tool | What it does |
+| --- | --- |
+| `search_skills` | Searches, or lists the skills behind a GitHub link |
+| `read_skill` | Shows a skill's instructions, files and audits |
+| `install_skill` | Installs it for the tools you picked in Settings, or the ones the agent names |
+| `list_installed_skills` | Lists what is there already |
+
+An agent can do less than you can in the app. It cannot install a skill that is rated critical or whose audits could not be loaded, it is told to ask you about one that is rated high or that runs its own commands, and it cannot replace or remove a skill.
+
 ## Is it safe?
 
 A skill is a set of instructions, sometimes with scripts, written by a stranger. Your agent will follow them, so read a skill before you install it.
 
 Download Any Skill never runs anything from a skill. It shows the audits that skills.sh and ClawHub publish, and asks you again when a skill is rated critical or the check failed. A skill that is rated high, or that nobody has audited, installs without a question, so look at the Safety section on its page. An audit can miss things too. [SECURITY.md](./SECURITY.md) lists what the app guards against.
 
-The app sends your searches to skills.sh and ClawHub. It gets skills from them, from GitHub, or from the website that publishes the skill, and asks the audit service of skills.sh about the ones you open or install. It has no analytics and collects nothing about you.
+The app sends your searches to skills.sh and ClawHub. It gets skills from them, from GitHub, or from the website that publishes the skill, and asks the audit service of skills.sh about the ones you, or your agent, open or install. It has no analytics and collects nothing about you.
 
 ## Limits
 

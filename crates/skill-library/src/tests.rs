@@ -1963,3 +1963,32 @@ fn t3_code_gets_skills_through_the_agents_it_runs() {
     assert!(env.lib.list().unwrap().is_empty());
     assert_eq!(env.trash.trashed_paths().len(), 3);
 }
+
+#[test]
+fn install_for_uses_only_the_named_tools_and_refuses_empty() {
+    let env = Env::new();
+    let settings = Settings {
+        install_to: vec![Tool::Claude],
+        theme: Theme::System,
+    };
+    env.lib.save_settings(&settings).unwrap();
+
+    let empty = env
+        .lib
+        .install_for(&[], &origin("pdf"), &simple_pkg("pdf", "v1"), false);
+    assert!(empty.is_err());
+
+    let installed = env
+        .lib
+        .install_for(
+            &[Tool::Codex],
+            &origin("pdf"),
+            &simple_pkg("pdf", "v1"),
+            false,
+        )
+        .unwrap();
+    let agents: Vec<Agent> = installed.placements.iter().map(|p| p.agent).collect();
+    assert_eq!(agents, [Agent::Codex]);
+    assert!(env.agent_dir(Agent::Codex).join("pdf/SKILL.md").exists());
+    assert!(!env.agent_dir(Agent::Claude).exists());
+}

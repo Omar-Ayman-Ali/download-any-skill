@@ -15,7 +15,7 @@ use std::time::{Duration, SystemTime};
 
 use skill_types::{
     Agent, AgentFolder, FileInfo, InstalledDetail, InstalledSkill, Placement, Result, Settings,
-    SkillError, SkillPackage, SkillRef, split_frontmatter,
+    SkillError, SkillPackage, SkillRef, Tool, split_frontmatter,
 };
 use tempfile::TempDir;
 
@@ -231,6 +231,21 @@ impl Library {
         package: &SkillPackage,
         replace: bool,
     ) -> Result<InstalledSkill> {
+        self.install_for(&self.settings().install_to, origin, package, replace)
+    }
+
+    pub fn install_for(
+        &self,
+        tools: &[Tool],
+        origin: &SkillRef,
+        package: &SkillPackage,
+        replace: bool,
+    ) -> Result<InstalledSkill> {
+        if tools.is_empty() {
+            return Err(SkillError::Other(
+                "Choose at least one folder to install skills into.".into(),
+            ));
+        }
         let _lock = self.lock();
         let skill_md_bytes = validate_package(package)?;
         let text = String::from_utf8_lossy(skill_md_bytes);
@@ -245,13 +260,12 @@ impl Library {
         let folder = folder_name(front.name.as_deref(), slug)?;
         let pkg_hash = package_content_hash(package);
 
-        let settings = self.settings();
         let mut manifest = read_manifest(&self.data);
 
-        let mut plans = Vec::with_capacity(settings.install_to.len());
+        let mut plans = Vec::with_capacity(tools.len());
         let mut planned_dirs = HashSet::new();
         let mut conflicts = Vec::new();
-        for &agent in settings.install_to.iter().flat_map(|tool| tool.folders()) {
+        for &agent in tools.iter().flat_map(|tool| tool.folders()) {
             let agent_dir = self.agent_dir(agent);
             check_agent_dir(&agent_dir)?;
             // Two tools can share a folder, and people link one skills folder to another.

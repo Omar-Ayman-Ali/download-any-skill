@@ -120,6 +120,15 @@ async fn save_settings(library: State<'_, SharedLibrary>, settings: Settings) ->
 }
 
 fn main() {
+    let context = tauri::generate_context!();
+    if std::env::args_os().nth(1).is_some_and(|arg| arg == "mcp") {
+        if let Err(err) = skill_mcp::serve(&context.config().identifier) {
+            eprintln!("{err}");
+            std::process::exit(1);
+        }
+        return;
+    }
+
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .setup(|app| {
@@ -145,6 +154,6 @@ fn main() {
             get_settings,
             save_settings,
         ])
-        .run(tauri::generate_context!())
+        .run(context)
         .expect("the app could not start");
 }

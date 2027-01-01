@@ -19,6 +19,12 @@ A skill comes from a stranger, and the app treats it that way.
 - Removing a skill moves it to the Trash. If it is a link to a folder elsewhere, only the link goes and the original stays. If the original is in another of the agents' skill folders, it is the same skill, so both go.
 - It asks again before it installs a skill that is rated critical, or when the audits could not be loaded. It does **not** ask about a skill that is rated high or that nobody has audited. The skill's page shows both.
 
+An agent that uses the app as an MCP server gets less than a person does, because text in a skill can try to trick it:
+
+- It cannot install a skill that is rated critical, or whose audits could not be loaded.
+- It is told to ask you before it installs a skill that is rated high, or that has hooks, which run commands by themselves. The app cannot check that it did, so keep your agent's own question before `install_skill` turned on.
+- It cannot replace or remove a skill.
+
 A way around any of these is a security problem, and so is anything that lets a skill, a directory or a web page run code through the app.
 
 ## What it cannot do

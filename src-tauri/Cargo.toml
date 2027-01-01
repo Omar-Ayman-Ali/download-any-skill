@@ -11,6 +11,7 @@ tauri-build = { version = "2", features = [] }
 skill-types.workspace = true
 skill-registry.workspace = true
 skill-library.workspace = true
+skill-mcp.workspace = true
 serde.workspace = true
 tauri = { version = "2", features = [] }
 tauri-plugin-opener = "2"
