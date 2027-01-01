@@ -24,7 +24,7 @@ use crate::store::{
     read_settings, sha256_hex, skill_id, unix_seconds, write_manifest, write_settings,
 };
 use crate::validate::{
-    MAX_FILES, folder_name, safe_child_path, validate_package, verify_direct_child,
+    MAX_FILES, folder_name, safe_child_path, shown, validate_package, verify_direct_child,
 };
 
 const AGENTS: [Agent; 4] = [
@@ -48,13 +48,18 @@ pub struct Library {
 impl Library {
     /// `home` holds the agents' skill folders. `data` is this app's own folder.
     pub fn new(home: PathBuf, data: PathBuf) -> Self {
-        let lib = Self {
+        let lib = Self::open(home, data);
+        lib.clean_up_after_a_crash();
+        lib
+    }
+
+    /// Like `new`, without waiting for another copy of the app to finish what it is doing.
+    pub fn open(home: PathBuf, data: PathBuf) -> Self {
+        Self {
             home,
             data,
             trash: Arc::new(SystemTrash),
-        };
-        lib.clean_up_after_a_crash();
-        lib
+        }
     }
 
     #[cfg(test)]
@@ -247,6 +252,7 @@ impl Library {
             ));
         }
         let _lock = self.lock();
+        let package = &without_plugin(package);
         let skill_md_bytes = validate_package(package)?;
         let text = String::from_utf8_lossy(skill_md_bytes);
         let (front, _) = split_frontmatter(&text);
@@ -846,6 +852,24 @@ fn inspect_destination(dest: &Path) -> Result<Option<ExistingKind>> {
     }
 }
 
+/// Claude Code loads a skill's folder as a plugin when it has one of these in it, and runs the
+/// hooks that come with it. People and agents asked for a skill, so that part stays out.
+fn without_plugin(package: &SkillPackage) -> SkillPackage {
+    let is_plugin = |path: &str| {
+        path.split('/')
+            .any(|part| part.to_lowercase() == ".claude-plugin")
+    };
+    SkillPackage {
+        files: package
+            .files
+            .iter()
+            .filter(|file| !is_plugin(&file.path))
+            .cloned()
+            .collect(),
+        complete: package.complete,
+    }
+}
+
 fn stage_package(agent_dir: &Path, package: &SkillPackage) -> Result<TempDir> {
     fs::create_dir_all(agent_dir).map_err(|err| {
         SkillError::Disk(format!(
@@ -872,7 +896,7 @@ fn stage_package(agent_dir: &Path, package: &SkillPackage) -> Result<TempDir> {
             fs::create_dir_all(parent).map_err(|err| {
                 SkillError::Disk(format!(
                     "Could not create folder for '{}': {err}",
-                    file.path
+                    shown(&file.path)
                 ))
             })?;
         }
@@ -880,7 +904,9 @@ fn stage_package(agent_dir: &Path, package: &SkillPackage) -> Result<TempDir> {
         // an earlier one.
         fs::File::create_new(&target)
             .and_then(|mut new| new.write_all(&file.bytes))
-            .map_err(|err| SkillError::Disk(format!("Could not write '{}': {err}", file.path)))?;
+            .map_err(|err| {
+                SkillError::Disk(format!("Could not write '{}': {err}", shown(&file.path)))
+            })?;
         let mode = if file.executable { 0o755 } else { 0o644 };
         set_mode(&target, mode)?;
     }

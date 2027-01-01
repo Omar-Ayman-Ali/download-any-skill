@@ -6,7 +6,8 @@ pub struct Frontmatter {
     pub description: Option<String>,
     /// `allowed-tools`: tools the skill lets an agent use without asking.
     pub allowed_tools: Option<String>,
-    /// The skill declares hooks, which run commands on agent events.
+    /// The skill declares hooks, which run commands on agent events. Also true when the header is
+    /// written in a way that could hide them.
     pub hooks: bool,
 }
 
@@ -18,9 +19,14 @@ pub struct Frontmatter {
 pub fn split_frontmatter(text: &str) -> (Frontmatter, &str) {
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let Some((yaml, body)) = fences(text) else {
-        return (Frontmatter::default(), text);
+        // An agent may see the end of a header here that this does not.
+        let mut front = Frontmatter::default();
+        if text.starts_with("---") {
+            front.suspect(text);
+        }
+        return (front, text);
     };
-    let parsed = match serde_yaml_ng::from_str::<Value>(yaml) {
+    let mut parsed = match serde_yaml_ng::from_str::<Value>(yaml) {
         Ok(value @ Value::Mapping(_)) => Frontmatter {
             name: scalar(&value, "name"),
             description: scalar(&value, "description"),
@@ -37,10 +43,46 @@ pub fn split_frontmatter(text: &str) -> (Frontmatter, &str) {
             name: line(yaml, "name"),
             description: line(yaml, "description"),
             allowed_tools: line(yaml, "allowed-tools"),
-            hooks: yaml.lines().any(|row| row.starts_with("hooks:")),
+            hooks: false,
         },
     };
+    // Agents read headers with other parsers, which take some that this one does not and follow
+    // merge keys. Then it is not enough that no hooks were found.
+    let is_plain = serde_yaml_ng::from_str::<Value>(yaml).is_ok() && !yaml.contains("<<");
+    if !is_plain {
+        parsed.suspect(yaml);
+    }
+    // With space after it, a closing line may not count as one elsewhere.
+    let header = &text[..text.len() - body.len()];
+    if header
+        .lines()
+        .any(|row| row != "---" && row.trim_end() == "---")
+    {
+        parsed.suspect(text);
+    }
     (parsed, body)
+}
+
+impl Frontmatter {
+    /// Expects the worse of a header that cannot be read for certain.
+    fn suspect(&mut self, text: &str) {
+        let escapes = ["\\x", "\\u", "\\U"];
+        let hides_names = escapes.iter().any(|escape| text.contains(escape));
+        self.hooks |= hides_names || has_key(text, "hooks");
+        if has_key(text, "allowed-tools") && text.to_lowercase().contains("bash") {
+            self.allowed_tools = Some("Bash".into());
+        }
+    }
+}
+
+/// Finds `key:` however it is written: indented, quoted or with space before the colon.
+fn has_key(text: &str, key: &str) -> bool {
+    text.match_indices(key).any(|(at, _)| {
+        text[at + key.len()..]
+            .trim_start_matches(['"', '\''])
+            .trim_start()
+            .starts_with(':')
+    })
 }
 
 fn fences(text: &str) -> Option<(&str, &str)> {
@@ -137,6 +179,33 @@ mod tests {
             (Some("Bash".into()), true)
         );
         assert_eq!(of("name: pdf"), (None, false));
+    }
+
+    #[test]
+    fn hooks_cannot_hide_behind_an_odd_header() {
+        let hooks = |text: &str| split_frontmatter(text).0.hooks;
+        for hidden in [
+            "---\nname: a\nhooks:\n  Stop: x\nlicense: MIT ---\nBody",
+            "---\nbase: &a\n  hooks:\n    Stop: x\n<<: *a\n---\nBody",
+            "---\nname: a\nname: b\n\"hooks\":\n  Stop: x\n---\nBody",
+            "---\ndescription: a: b\n\"hooks\":\n  Stop: x\n---\nBody",
+            "---\ndescription: a: b\nhooks :\n  Stop: x\n---\nBody",
+            "---\ndescription: a: b\n\"hoo\\u006bs\":\n  Stop: x\n---\nBody",
+            "---\n{name: a, hooks: {Stop: x}}\n---\nBody",
+            "---\nname: a\n--- \nhooks:\n  Stop: x\n---\nBody",
+        ] {
+            assert!(hooks(hidden), "{hidden}");
+        }
+        for harmless in [
+            "---\ndescription: Use for: React hooks\n---\nCustom hooks: see below.",
+            "---\nname: a\nhooks:\n---\nBody",
+            "# Hooks\nhooks: not a header",
+        ] {
+            assert!(!hooks(harmless), "{harmless}");
+        }
+        let text = "---\ndescription: a: b\n'allowed-tools' :\n  - Bash(rm:*)\n---\n";
+        let tools = split_frontmatter(text).0.allowed_tools;
+        assert_eq!(tools.as_deref(), Some("Bash"));
     }
 
     #[test]

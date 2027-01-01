@@ -24,7 +24,8 @@ use tokio::sync::Semaphore;
 
 use crate::http::{
     Endpoints, HttpClient, SingleFlight, check_limits, git_blob_sha1, is_skill_md_path,
-    normalize_root_skill_md, parse_github_source, split_owner_repo, validate_github_folder_path,
+    normalize_root_skill_md, normalize_skill_name, parse_github_source, split_owner_repo,
+    validate_github_folder_path,
 };
 
 const MAX_DESCRIBE_CACHE: usize = 512;
@@ -416,28 +417,35 @@ impl RegistryClient {
                     )
                     .await?
                 };
-                let front_name = md.as_deref().and_then(|t| split_frontmatter(t).0.name);
-                let folder = github_folder_name(repo, &skill.slug);
-                let audits = self
-                    .github_audits_for(owner, repo, front_name, folder)
-                    .await
-                    .ok();
+                let audits = self.ratings(skill, md.as_deref()).await.ok();
                 (md, files, complete, audits, None)
             }
             Registry::SkillsSh => {
                 if let Some((owner, repo)) = split_owner_repo(&skill.source) {
-                    let (meta_res, audits_res) = tokio::join!(
+                    // Nearly every skill is rated under the name it was found by, so ask early.
+                    let names = rated_names(&skill.slug, None);
+                    let (meta_res, early) = tokio::join!(
                         self.detail_skills_sh_github(skill, owner, repo),
-                        skills_sh::audits(
+                        skills_sh::audits_from_service(
                             &self.inner.http,
                             &self.inner.endpoints.audit,
                             owner,
                             repo,
-                            &skill.slug,
+                            &names,
                         )
                     );
                     let (md, files, complete) = meta_res?;
-                    (md, files, complete, audits_res.ok(), None)
+                    let own_name = md.as_deref().and_then(|t| split_frontmatter(t).0.name);
+                    let audits = match early {
+                        Ok(audits)
+                            if !audits.is_empty()
+                                && rated_names(&skill.slug, own_name.as_deref()) == names =>
+                        {
+                            Some(audits)
+                        }
+                        _ => self.ratings(skill, md.as_deref()).await.ok(),
+                    };
+                    (md, files, complete, audits, None)
                 } else if let Some(package) = self.cached_package(skill) {
                     let (md, files, complete) = package_parts(&package);
                     (md, files, complete, Some(Vec::new()), None)
@@ -690,76 +698,93 @@ impl RegistryClient {
         Ok((md_text, files, selection.complete))
     }
 
-    /// Empty when nobody has audited the skill (including website sources).
-    pub async fn audits(&self, skill: &SkillRef) -> Result<Vec<Audit>> {
-        match skill.registry {
-            Registry::SkillsSh => {
-                let Some((owner, repo)) = split_owner_repo(&skill.source) else {
-                    return Ok(Vec::new());
-                };
-                skills_sh::audits(
-                    &self.inner.http,
-                    &self.inner.endpoints.audit,
-                    owner,
-                    repo,
-                    &skill.slug,
-                )
-                .await
-            }
+    /// The skill and its ratings. This is the only way to get something to install, because a
+    /// skill can only be looked up safely once it is clear what it is: a repository gives the same
+    /// skill for several spellings, and the ratings know just one of them.
+    ///
+    /// No ratings means that nobody has rated it. An error means that this could not be found out.
+    pub async fn fetch_rated(
+        &self,
+        skill: &SkillRef,
+    ) -> Result<(SkillPackage, Result<Vec<Audit>>)> {
+        let package = self.fetch(skill).await?;
+        let audits = self.ratings(skill, find_package_skill_md(&package)).await;
+        Ok((package, audits))
+    }
+
+    async fn ratings(&self, skill: &SkillRef, skill_md: Option<&str>) -> Result<Vec<Audit>> {
+        let (owner, repo, git_ref, asked) = match skill.registry {
             Registry::ClawHub => {
-                claw_hub::audits(
+                return claw_hub::audits(
                     &self.inner.http,
                     &self.inner.endpoints.claw_hub,
                     &skill.source,
                     &skill.slug,
                 )
-                .await
+                .await;
             }
+            Registry::SkillsSh => match split_owner_repo(&skill.source) {
+                Some((owner, repo)) => (owner, repo, None, skill.slug.clone()),
+                // Nobody rates what a website serves.
+                None => return Ok(Vec::new()),
+            },
             Registry::Github => {
                 let (owner, repo, git_ref) = parse_github_source(&skill.source)?;
-                let front_name = if let Some(pkg) = self.cached_package(skill) {
-                    find_package_skill_md(&pkg).and_then(|md| split_frontmatter(md).0.name)
-                } else {
-                    github::fetch_skill_md(
-                        &self.inner.http,
-                        &self.inner.endpoints,
-                        &self.inner.trees,
-                        owner,
-                        repo,
-                        git_ref.unwrap_or("HEAD"),
-                        &skill.slug,
-                    )
-                    .await
-                    .ok()
-                    .and_then(|md| split_frontmatter(&md).0.name)
-                };
                 let folder = github_folder_name(repo, &skill.slug);
-                self.github_audits_for(owner, repo, front_name, folder)
-                    .await
+                (owner, repo, git_ref, folder)
             }
+        };
+        let skill_md = skill_md
+            .ok_or_else(|| SkillError::Other("Could not read this skill's SKILL.md.".into()))?;
+        let names = rated_names(&asked, split_frontmatter(skill_md).0.name.as_deref());
+
+        let look_up = async {
+            let http = &self.inner.http;
+            let endpoints = &self.inner.endpoints;
+            let found = skills_sh::audits_for_names(http, endpoints, owner, repo, &names).await?;
+            if !found.is_empty() {
+                return Ok(found);
+            }
+            // GitHub still answers to a repository's old name, but the ratings do not.
+            match github::current_name(http, endpoints, owner, repo).await? {
+                Some((owner, repo)) => {
+                    skills_sh::audits_for_names(http, endpoints, &owner, &repo, &names).await
+                }
+                None => Ok(found),
+            }
+        };
+        let mut audits = tokio::time::timeout(Duration::from_secs(20), look_up)
+            .await
+            .map_err(|_| SkillError::Offline("The audit check timed out.".into()))??;
+        if git_ref.is_some() {
+            // The ratings are about the newest version. Any other one can hold anything, even a
+            // stranger's commit from a fork, so a good rating means nothing for it.
+            audits.retain(|audit| audit.risk >= Risk::High);
         }
+        Ok(audits)
     }
 
-    async fn github_audits_for(
-        &self,
-        owner: &str,
-        repo: &str,
-        front_name: Option<String>,
-        folder_name: String,
-    ) -> Result<Vec<Audit>> {
-        let mut names = Vec::with_capacity(2);
-        if let Some(name) = front_name {
-            names.push(name);
-        }
-        names.push(folder_name);
-        skills_sh::audits_for_names(
-            &self.inner.http,
-            &self.inner.endpoints.audit,
-            owner,
-            repo,
-            &names,
-        )
-        .await
+    #[cfg(test)]
+    async fn audits(&self, skill: &SkillRef) -> Result<Vec<Audit>> {
+        let package = self.cached_package(skill);
+        let skill_md = match package.as_ref().and_then(find_package_skill_md) {
+            Some(text) => text.to_owned(),
+            None if skill.registry == Registry::Github => {
+                let (owner, repo, git_ref) = parse_github_source(&skill.source)?;
+                github::fetch_skill_md(
+                    &self.inner.http,
+                    &self.inner.endpoints,
+                    &self.inner.trees,
+                    owner,
+                    repo,
+                    git_ref.unwrap_or("HEAD"),
+                    &skill.slug,
+                )
+                .await?
+            }
+            None => String::new(),
+        };
+        self.ratings(skill, Some(&skill_md)).await
     }
 
     pub async fn fetch(&self, skill: &SkillRef) -> Result<SkillPackage> {
@@ -939,6 +964,20 @@ impl Default for RegistryClient {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// Every name a skill may be rated under: what it was asked for by and what it calls itself, each
+/// also in the form that skills.sh turns names into.
+fn rated_names(asked: &str, own_name: Option<&str>) -> Vec<String> {
+    let mut names = Vec::with_capacity(4);
+    for name in [Some(asked), own_name].into_iter().flatten() {
+        for name in [name.trim().to_owned(), normalize_skill_name(name.trim())] {
+            if !name.is_empty() && !names.contains(&name) {
+                names.push(name);
+            }
+        }
+    }
+    names
 }
 
 fn github_folder_name(repo: &str, slug: &str) -> String {

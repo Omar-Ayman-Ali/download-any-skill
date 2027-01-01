@@ -12,7 +12,8 @@ A skill comes from a stranger, and the app treats it that way.
 
 - It never runs anything from a skill. Instructions are shown without raw HTML or remote images.
 - It rejects packages with absolute paths, `..`, backslashes or `.git` inside them. On Windows it also rejects names that Windows reads as another file, like `SKILL.md.` or `nul`.
-- It leaves out links inside a package, and tells you that files are missing.
+- It leaves out links inside a package, and tells you that files are missing. It also leaves out `.claude-plugin` folders, because Claude Code would load the skill as a plugin and run its hooks.
+- It looks up the ratings of what it downloaded, under every name the skill goes by. Ratings are about the newest version, so good ones are not shown for an older version, a branch or a fork.
 - A skill can have at most 2,000 files, 25 MB in one file and 60 MB in total.
 - It prepares a skill in a temporary folder and then moves it into place, so a broken download never leaves half a skill behind.
 - It asks before it replaces a different skill, or one that you changed. The old one goes to the Trash.
@@ -21,9 +22,10 @@ A skill comes from a stranger, and the app treats it that way.
 
 An agent that uses the app as an MCP server gets less than a person does, because text in a skill can try to trick it:
 
-- It cannot install a skill that is rated critical, or whose audits could not be loaded.
-- It is told to ask you before it installs a skill that is rated high, or that has hooks, which run commands by themselves. The app cannot check that it did, so keep your agent's own question before `install_skill` turned on.
-- It cannot replace or remove a skill.
+- It cannot install a skill that is rated critical, or whose ratings could not be loaded.
+- It is told to ask you before it installs a skill that is rated high, that nobody has rated, that has hooks, or that may run terminal commands without asking. The app cannot check that it did, so keep your agent's own question before `install_skill` turned on.
+- It can only open a skill from a website when that website came up in a search.
+- It cannot remove a skill, or replace one that you made or changed.
 
 A way around any of these is a security problem, and so is anything that lets a skill, a directory or a web page run code through the app.
 

@@ -504,6 +504,28 @@ pub(crate) async fn list_skills_in_repo(
         .collect())
 }
 
+/// What a renamed or moved repository is called now. `None` when the name is still right.
+pub(crate) async fn current_name(
+    http: &HttpClient,
+    endpoints: &Endpoints,
+    owner: &str,
+    repo: &str,
+) -> Result<Option<(String, String)>> {
+    let base = endpoints.git_clone_base.trim_end_matches('/');
+    let url = match http.final_url(&format!("{base}/{owner}/{repo}")).await {
+        Ok(url) => url,
+        // The page is gone or private. The files came from somewhere else, so the name stays.
+        Err(SkillError::NotFound(_)) => return Ok(None),
+        Err(err) => return Err(err),
+    };
+    let now = url.path().trim_matches('/').to_owned();
+    let Some((new_owner, new_repo)) = split_owner_repo(&now) else {
+        return Ok(None);
+    };
+    let same = new_owner.eq_ignore_ascii_case(owner) && new_repo.eq_ignore_ascii_case(repo);
+    Ok((!same).then(|| (new_owner.to_owned(), new_repo.to_owned())))
+}
+
 pub(crate) async fn find_skill_folder(
     http: &HttpClient,
     endpoints: &Endpoints,

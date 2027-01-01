@@ -95,6 +95,12 @@ impl HttpClient {
         Self { client, well_known }
     }
 
+    /// Where `url` leads after redirects. The page itself is not read.
+    pub(crate) async fn final_url(&self, url: &str) -> Result<Url> {
+        let response = send_checked(&self.client, url, JSON_TIMEOUT).await?;
+        Ok(response.url().clone())
+    }
+
     pub(crate) async fn get_bytes(&self, url: &str, max_bytes: u64) -> Result<Vec<u8>> {
         self.get_bytes_with(&self.client, url, max_bytes, DOWNLOAD_TIMEOUT)
             .await

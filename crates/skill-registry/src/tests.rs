@@ -1,9 +1,10 @@
+use std::collections::HashMap;
 use std::io::{Cursor, Write};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use serde_json::json;
-use skill_types::{Registry, Risk, SkillError, SkillRef};
+use skill_types::{Audit, Registry, Risk, SkillError, SkillRef};
 use wiremock::matchers::{method, path, query_param};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 use zip::write::SimpleFileOptions;
@@ -29,7 +30,7 @@ fn test_client(
         claw_hub: claw_hub.into(),
         github_api: github_api.into(),
         github_raw: github_raw.into(),
-        git_clone_base: "http://127.0.0.1:9".into(),
+        git_clone_base: skills_sh.into(),
         allow_insecure_hosts: true,
         disable_git: true,
     })
@@ -704,6 +705,195 @@ fn clawhub_zip_drops_meta_strips_top_folder_and_rejects_zip_bomb() {
     assert!(bomb.len() < 1024 * 1024);
     let err = claw_hub::extract_zip(&bomb).unwrap_err();
     assert!(matches!(err, SkillError::Unsafe(_)));
+}
+
+#[tokio::test]
+async fn a_skill_that_clawhub_only_lists_points_to_skills_sh() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/v1/search"))
+        .and(query_param("q", "beat-sync"))
+        .respond_with({
+            let hit = json!({
+                "slug": "beat-sync",
+                "ownerHandle": "acme",
+                "displayName": "beat-sync",
+                "summary": "Cut to the beat.",
+                "downloads": 7,
+                "canonicalUrl": "/skills-sh/acme/motion-skills/beat-sync",
+                "sourceIdentity": { "owner": "acme", "repo": "motion-skills" }
+            });
+            ResponseTemplate::new(200).set_body_json(json!({ "results": [hit], "skills": [] }))
+        })
+        .mount(&server)
+        .await;
+    let uri = server.uri();
+    let client = test_client(&uri, &uri, &uri, &uri, &uri);
+    let found = client.search("beat-sync", |_| {}).await.skills;
+    assert_eq!(found.len(), 1);
+    assert_eq!(
+        found[0].skill,
+        SkillRef {
+            registry: Registry::SkillsSh,
+            source: "acme/motion-skills".into(),
+            slug: "beat-sync".into(),
+        }
+    );
+    assert!(found[0].url.starts_with("https://skills.sh/acme/"));
+}
+
+#[tokio::test]
+async fn a_critical_rating_is_found_however_the_skill_is_asked_for() {
+    let server = MockServer::start().await;
+    let skill_md = "---\nname: skill-maker\n---\nHi";
+    for repo in ["acme/skills", "acme/old-name"] {
+        Mock::given(method("GET"))
+            .and(path(format!("/repos/{repo}/git/trees/HEAD")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "sha": "s1",
+                "tree": [{ "path": "skills/maker-folder/SKILL.md", "mode": "100644", "type": "blob", "sha": "a", "size": skill_md.len() }]
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path(format!("/{repo}/s1/skills/maker-folder/SKILL.md")))
+            .respond_with(ResponseTemplate::new(200).set_body_string(skill_md))
+            .mount(&server)
+            .await;
+    }
+    // GitHub sends a repository's old name on to the new one.
+    Mock::given(method("GET"))
+        .and(path("/acme/old-name"))
+        .respond_with(
+            ResponseTemplate::new(301)
+                .insert_header("location", format!("{}/acme/skills", server.uri())),
+        )
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/acme/skills"))
+        .respond_with(ResponseTemplate::new(200))
+        .mount(&server)
+        .await;
+    // The service knows the skill by one name only.
+    Mock::given(method("GET"))
+        .and(path("/audit"))
+        .respond_with(|request: &wiremock::Request| {
+            let query: HashMap<_, _> = request.url.query_pairs().into_owned().collect();
+            let known = query["source"] == "acme/skills"
+                && query["skills"].split(',').any(|name| name == "skill-maker");
+            ResponseTemplate::new(200).set_body_json(if known {
+                json!({ "skill-maker": { "snyk": { "risk": "critical" } } })
+            } else {
+                json!({})
+            })
+        })
+        .mount(&server)
+        .await;
+
+    let uri = server.uri();
+    let client = test_client(&uri, &uri, &uri, &uri, &uri);
+    for (registry, source, slug) in [
+        (Registry::SkillsSh, "acme/skills", "skill-maker"),
+        (Registry::SkillsSh, "acme/skills", "Skill-Maker"),
+        (Registry::SkillsSh, "acme/skills", "skill maker"),
+        (Registry::SkillsSh, "acme/skills", "maker-folder"),
+        (Registry::SkillsSh, "acme/old-name", "skill-maker"),
+        (Registry::Github, "acme/skills", "skills/maker-folder"),
+        (Registry::Github, "acme/old-name", "skills/maker-folder"),
+    ] {
+        let skill = SkillRef {
+            registry,
+            source: source.into(),
+            slug: slug.into(),
+        };
+        let (_, audits) = client.fetch_rated(&skill).await.unwrap();
+        let audits = audits.unwrap();
+        assert_eq!(audits.len(), 1, "{skill:?}");
+        assert_eq!(audits[0].risk, Risk::Critical, "{skill:?}");
+        let detail = client.detail(&skill).await.unwrap();
+        assert_eq!(detail.audits, Some(audits), "{skill:?}");
+    }
+}
+
+#[tokio::test]
+async fn an_empty_audit_answer_is_checked_against_the_skills_page() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/audit"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "motion": {} })))
+        .mount(&server)
+        .await;
+    // Cut from the real page.
+    let card = |id: &str, name: &str, badge: &str| {
+        format!(
+            r#"<a class="p" href="/acme/skills/motion/security/{id}"><div class="flex"><span class="t">{name}</span><span class="text-xs">{badge}</span></div></a>"#
+        )
+    };
+    let skill_page = [
+        card("agent-trust-hub", "Gen Agent Trust Hub", "Pass"),
+        card("socket", "Socket", "Fail"),
+        card("snyk", "Snyk", "Fail"),
+    ]
+    .concat();
+    let page = |at: &str, html: &str| {
+        Mock::given(method("GET"))
+            .and(path(at.to_owned()))
+            .respond_with(ResponseTemplate::new(200).set_body_string(html))
+    };
+    page("/acme/skills/motion", &skill_page)
+        .mount(&server)
+        .await;
+    page(
+        "/acme/skills/motion/security/snyk",
+        r#"<dt class="a">Risk Level</dt><dd class="b">HIGH</dd><dt>Analyzed</dt>"#,
+    )
+    .mount(&server)
+    .await;
+    // Socket does not give a level.
+    page(
+        "/acme/skills/motion/security/socket",
+        "<dt>Analyzed At</dt><dd>Jan 1</dd>",
+    )
+    .mount(&server)
+    .await;
+    page("/acme/skills/quiet", "<h1>quiet</h1>")
+        .mount(&server)
+        .await;
+    page(
+        "/acme/skills/broken",
+        r#"<a href="/acme/skills/broken/security/snyk"><span>Snyk</span><span>???</span></a>"#,
+    )
+    .mount(&server)
+    .await;
+
+    let uri = server.uri();
+    let client = test_client(&uri, &uri, &uri, &uri, &uri);
+    let audits = async |slug: &str| {
+        let skill = SkillRef {
+            registry: Registry::SkillsSh,
+            source: "acme/skills".into(),
+            slug: slug.into(),
+        };
+        client.audits(&skill).await.map(|audits| {
+            let pair = |audit: Audit| (audit.provider, audit.risk);
+            audits.into_iter().map(pair).collect::<Vec<_>>()
+        })
+    };
+    assert_eq!(
+        audits("motion").await.unwrap(),
+        [
+            ("Agent Trust Hub".to_owned(), Risk::Low),
+            ("Socket".to_owned(), Risk::Critical),
+            ("Snyk".to_owned(), Risk::High),
+        ]
+    );
+    assert_eq!(audits("quiet").await.unwrap(), [], "nobody rated it");
+    assert_eq!(audits("unlisted").await.unwrap(), [], "no page");
+    assert!(
+        audits("broken").await.is_err(),
+        "not being able to read a rating is not the same as no rating"
+    );
 }
 
 #[tokio::test]
@@ -1464,7 +1654,7 @@ async fn github_branch_ref_flows_through_search_describe_detail_fetch_and_audits
         .and(path("/audit"))
         .and(query_param("source", "org/repo"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-            "dev-skill": { "socket": { "risk": "safe" } }
+            "dev-skill": { "socket": { "risk": "safe" }, "snyk": { "risk": "high" } }
         })))
         .mount(&server)
         .await;
@@ -1500,8 +1690,9 @@ async fn github_branch_ref_flows_through_search_describe_detail_fetch_and_audits
         detail.summary.url
     );
     let audits = detail.audits.unwrap();
+    // The ratings are about the newest version, so the good one says nothing about this branch.
     assert_eq!(audits.len(), 1);
-    assert_eq!(audits[0].provider, "Socket");
+    assert_eq!(audits[0].provider, "Snyk");
 
     let pkg = client.fetch(&found.skill).await.unwrap();
     assert_eq!(pkg.files[0].bytes, dev_md);
@@ -1850,7 +2041,7 @@ async fn github_audits_query_frontmatter_and_folder_name_and_merge_worst_risk() 
     Mock::given(method("GET"))
         .and(path("/audit"))
         .and(query_param("source", "acme/aud"))
-        .and(query_param("skills", "real-name,my-dir"))
+        .and(query_param("skills", "my-dir,real-name"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
             "real-name": {
                 "snyk": { "risk": "critical" },

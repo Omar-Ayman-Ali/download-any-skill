@@ -4,6 +4,7 @@ use std::time::Duration;
 use serde::Deserialize;
 use skill_types::{Audit, Registry, Result, Risk, SkillError, SkillRef, SkillSummary};
 
+use crate::Endpoints;
 use crate::http::{
     HttpClient, MAX_AUDIT_BYTES, MAX_JSON_BYTES, MAX_TOTAL_BYTES, encode_path, percent_encode,
     split_owner_repo, validate_github_owner, validate_github_repo, validate_public_host,
@@ -188,17 +189,115 @@ pub(crate) fn find_skill_md(files: &[DownloadFile]) -> Option<&DownloadFile> {
     })
 }
 
-pub(crate) async fn audits(
+/// The audit service sometimes answers that it has nothing about a skill while skills.sh shows its
+/// ratings, even critical ones. So an empty answer only counts when the skill's page agrees.
+pub(crate) async fn audits_for_names(
     http: &HttpClient,
-    audit_base: &str,
+    endpoints: &Endpoints,
     owner: &str,
     repo: &str,
-    slug: &str,
+    names: &[String],
 ) -> Result<Vec<Audit>> {
-    audits_for_names(http, audit_base, owner, repo, &[slug.to_owned()]).await
+    let found = audits_from_service(http, &endpoints.audit, owner, repo, names).await?;
+    if !found.is_empty() {
+        return Ok(found);
+    }
+    for name in names {
+        let fut = audits_from_pages(http, &endpoints.skills_sh, owner, repo, name);
+        let found = tokio::time::timeout(Duration::from_secs(10), fut)
+            .await
+            .map_err(|_| SkillError::Offline("The audit check timed out.".into()))??;
+        if !found.is_empty() {
+            return Ok(found);
+        }
+    }
+    Ok(Vec::new())
 }
 
-pub(crate) async fn audits_for_names(
+async fn audits_from_pages(
+    http: &HttpClient,
+    skills_sh_base: &str,
+    owner: &str,
+    repo: &str,
+    name: &str,
+) -> Result<Vec<Audit>> {
+    let path = format!("/{owner}/{repo}/{}", encode_path(name));
+    let base = skills_sh_base.trim_end_matches('/');
+    let page = match http
+        .get_bytes(&format!("{base}{path}"), MAX_JSON_BYTES)
+        .await
+    {
+        Ok(page) => page,
+        // skills.sh does not list this skill, so nobody rated it there.
+        Err(SkillError::NotFound(_)) => return Ok(Vec::new()),
+        Err(err) => return Err(err),
+    };
+    let page = String::from_utf8_lossy(&page);
+    let mut audits = Vec::new();
+    for (id, provider) in [
+        ("agent-trust-hub", "Agent Trust Hub"),
+        ("socket", "Socket"),
+        ("snyk", "Snyk"),
+    ] {
+        // The page may spell the skill's name its own way, so take the link from there.
+        let Some((before, rest)) = page.split_once(&format!("/security/{id}\"")) else {
+            continue;
+        };
+        let start = before.rsplit('"').next().unwrap_or_default();
+        if !start.starts_with('/') {
+            return Err(SkillError::Other(format!(
+                "Could not read the rating by {provider}."
+            )));
+        }
+        let link = format!("{start}/security/{id}");
+        let badge = rest
+            .split_once("</a>")
+            .and_then(|(card, _)| last_text(card));
+        let risk = match badge {
+            Some("Pass") => Risk::Low,
+            Some(badge @ ("Warn" | "Fail")) => {
+                // Both cover more than one level. Without the exact one, expect the worse.
+                let details = http
+                    .get_bytes(&format!("{base}{link}"), MAX_JSON_BYTES)
+                    .await?;
+                match risk_on_page(&String::from_utf8_lossy(&details)) {
+                    Risk::Unknown if badge == "Warn" => Risk::High,
+                    Risk::Unknown => Risk::Critical,
+                    exact => exact,
+                }
+            }
+            _ => {
+                return Err(SkillError::Other(format!(
+                    "Could not read the rating by {provider}."
+                )));
+            }
+        };
+        audits.push(Audit {
+            provider: provider.into(),
+            risk,
+        });
+    }
+    Ok(audits)
+}
+
+/// `<dt>Risk Level</dt><dd>CRITICAL</dd>`
+fn risk_on_page(page: &str) -> Risk {
+    let level = page
+        .split_once("Risk Level</dt>")
+        .and_then(|(_, rest)| rest.split_once("</dd>"))
+        .and_then(|(value, _)| value.rsplit('>').next());
+    parse_risk(level)
+}
+
+/// The text of the last element in `html` that has any.
+fn last_text(html: &str) -> Option<&str> {
+    html.rsplit('>')
+        .filter_map(|part| part.split('<').next())
+        .map(str::trim)
+        .find(|text| !text.is_empty())
+}
+
+pub(crate) async fn audits_from_service(
     http: &HttpClient,
     audit_base: &str,
     owner: &str,

@@ -65,11 +65,9 @@ async fn install(
     replace: bool,
     accept_risk: bool,
 ) -> Result<InstallReport> {
-    // Ask about risk before spending time on the download.
+    let (package, audits) = client.fetch_rated(&skill).await?;
     if !accept_risk {
-        let audits = client
-            .audits(&skill)
-            .await
+        let audits = audits
             .map_err(|_| SkillError::Risky("Could not check whether this skill is safe.".into()))?;
         if let Some(audit) = audits.iter().find(|audit| audit.risk == Risk::Critical) {
             return Err(SkillError::Risky(format!(
@@ -78,7 +76,6 @@ async fn install(
             )));
         }
     }
-    let package = client.fetch(&skill).await?;
     on_disk(&library, move |library| {
         let skill = library.install(&skill, &package, replace)?;
         Ok(InstallReport {

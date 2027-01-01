@@ -92,11 +92,16 @@ A directory takes 0.5 to 2 s to answer, sometimes 6 s. So results come in stages
 every download includes it, and it uses the same settings and the same lock as an open window. The window shows
 what an agent installed when it gets the focus.
 
-- Four tools: search, read, install, list. No replace and no remove. Those need a person, and the app has them.
-- What a skill says is a stranger's text in front of an agent, so `read_skill` labels it as such.
+- Four tools: search, read, install, list. It cannot remove a skill, or replace one that someone made or changed.
+  Those need a person, and the app has them.
+- What a skill says is a stranger's text in front of an agent, so every answer with such text says so, and names
+  and descriptions are cut to one line of a sane length. File names in error messages are, too.
 - Nobody sees the Safety section when an agent installs, so the rules are stricter than in the window. Critical
-  and unchecked skills are refused. A high rating or hooks need `user_accepted_risk`, which the agent may only
-  set after asking.
+  and unchecked skills are refused. A high rating, no rating, hooks and commands without asking need
+  `user_accepted_risk`, which the agent may only set after asking. All reasons come at once, so that one yes
+  covers them.
+- Some agents start servers without the user's own environment. Where `XDG_DATA_HOME` is set, pass it on, or the
+  server keeps its own settings and list.
 - An installed skill is often needed right away, so the answer says where its `SKILL.md` is.
 
 ## Motion
@@ -130,6 +135,12 @@ Skills are instructions and scripts from strangers.
   is put back at the next start.
 - Remove means Trash, never permanent delete. For a symlink, remove the link only.
 - Never run anything from a skill. Render Markdown without raw HTML or remote images.
+- A repository gives the same skill for several spellings of its name, and the ratings know just one. So download
+  first, then ask about what came. `fetch_rated` is the only way to get something to install.
+- The audit service sometimes answers that it has nothing while skills.sh shows ratings, even critical ones. Only
+  believe it when the skill's page says the same.
+- Agents read headers with other YAML parsers. When a header is not plain, expect hooks unless there is no sign
+  of them.
 - Show audit results, the tools a skill pre-approves, and whether it has hooks. Only a `critical` result, or
   audits that could not be checked, adds a confirmation, so normal installs stay one click.
 

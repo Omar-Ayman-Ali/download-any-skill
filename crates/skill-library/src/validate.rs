@@ -23,7 +23,7 @@ pub(crate) fn validate_package(package: &SkillPackage) -> Result<&[u8]> {
         if file.bytes.len() > MAX_FILE_BYTES {
             return Err(SkillError::Unsafe(format!(
                 "The file '{}' exceeds the 25 MB per-file limit.",
-                file.path
+                shown(&file.path)
             )));
         }
         total_bytes = total_bytes.saturating_add(file.bytes.len() as u64);
@@ -39,7 +39,7 @@ pub(crate) fn validate_package(package: &SkillPackage) -> Result<&[u8]> {
         if !seen_files.insert(lower.clone()) {
             return Err(SkillError::Unsafe(format!(
                 "This skill contains duplicate paths for '{}'.",
-                file.path
+                shown(&file.path)
             )));
         }
         for (idx, _) in lower.match_indices('/') {
@@ -56,7 +56,7 @@ pub(crate) fn validate_package(package: &SkillPackage) -> Result<&[u8]> {
         if dir_prefixes.contains(&lower) {
             return Err(SkillError::Unsafe(format!(
                 "The path '{}' is used as both a file and a folder.",
-                file.path
+                shown(&file.path)
             )));
         }
     }
@@ -66,7 +66,23 @@ pub(crate) fn validate_package(package: &SkillPackage) -> Result<&[u8]> {
     })
 }
 
+/// A path from a stranger, for a message. Agents read those too, so it must not look like more
+/// than a path.
+pub(crate) fn shown(path: &str) -> String {
+    const MAX: usize = 80;
+    let mut shown: String = path
+        .chars()
+        .take(MAX)
+        .map(|c| if c.is_control() { '\u{fffd}' } else { c })
+        .collect();
+    if path.chars().nth(MAX).is_some() {
+        shown.push('…');
+    }
+    shown
+}
+
 fn validate_relative_path(path: &str) -> Result<()> {
+    let shown = shown(path);
     if path.is_empty() {
         return Err(SkillError::Unsafe(
             "A file in this skill has an empty path.".into(),
@@ -79,40 +95,40 @@ fn validate_relative_path(path: &str) -> Result<()> {
     }
     if path.contains('\\') {
         return Err(SkillError::Unsafe(format!(
-            "The path '{path}' contains a backslash."
+            "The path '{shown}' contains a backslash."
         )));
     }
     if path.starts_with('/') || Path::new(path).is_absolute() {
         return Err(SkillError::Unsafe(format!(
-            "The path '{path}' must be relative, not absolute."
+            "The path '{shown}' must be relative, not absolute."
         )));
     }
     let bytes = path.as_bytes();
     if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
         return Err(SkillError::Unsafe(format!(
-            "The path '{path}' contains a Windows drive prefix."
+            "The path '{shown}' contains a Windows drive prefix."
         )));
     }
 
     for segment in path.split('/') {
         if segment.is_empty() {
             return Err(SkillError::Unsafe(format!(
-                "The path '{path}' contains an empty segment."
+                "The path '{shown}' contains an empty segment."
             )));
         }
         if segment == "." || segment == ".." {
             return Err(SkillError::Unsafe(format!(
-                "The path '{path}' contains a '{segment}' component."
+                "The path '{shown}' contains a '.' or '..' component."
             )));
         }
         if segment.eq_ignore_ascii_case(".git") {
             return Err(SkillError::Unsafe(format!(
-                "The path '{path}' contains a .git folder."
+                "The path '{shown}' contains a .git folder."
             )));
         }
         if cfg!(windows) && !is_windows_name(segment) {
             return Err(SkillError::Unsafe(format!(
-                "Windows cannot store a file named '{path}'."
+                "Windows cannot store a file named '{shown}'."
             )));
         }
     }

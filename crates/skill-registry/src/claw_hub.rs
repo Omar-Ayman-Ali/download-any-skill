@@ -7,8 +7,10 @@ use skill_types::{
 
 use crate::archive;
 use crate::http::{
-    HttpClient, MAX_JSON_BYTES, MAX_TOTAL_BYTES, percent_encode, validate_single_slug,
+    HttpClient, MAX_JSON_BYTES, MAX_TOTAL_BYTES, percent_encode, split_owner_repo,
+    validate_single_slug,
 };
+use crate::skills_sh;
 
 #[derive(Deserialize)]
 struct SearchResponse {
@@ -37,6 +39,17 @@ struct SearchHit {
     trust: Option<Trust>,
     #[serde(default)]
     native: Option<NativeHit>,
+    /// Set when ClawHub only lists a skill that lives on skills.sh.
+    #[serde(default)]
+    source_identity: Option<SourceIdentity>,
+}
+
+#[derive(Deserialize)]
+struct SourceIdentity {
+    #[serde(default)]
+    owner: Option<String>,
+    #[serde(default)]
+    repo: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -189,6 +202,38 @@ pub(crate) async fn search(
             .trust
             .as_ref()
             .is_some_and(|t| is_flagged_verdict(t.claw_hub_verdict.as_deref()));
+        // ClawHub cannot serve these, and skills.sh has their ratings.
+        if hit
+            .canonical_url
+            .as_deref()
+            .is_some_and(|url| url.starts_with("/skills-sh/"))
+        {
+            let Some(SourceIdentity {
+                owner: Some(owner),
+                repo: Some(repo),
+            }) = hit.source_identity
+            else {
+                continue;
+            };
+            let source = format!("{owner}/{repo}");
+            if split_owner_repo(&source).is_none() {
+                continue;
+            }
+            out.push(SkillSummary {
+                url: skills_sh::skill_url(&source, &slug),
+                skill: SkillRef {
+                    registry: Registry::SkillsSh,
+                    source,
+                    slug,
+                },
+                name,
+                description,
+                installs: hit.downloads,
+                official: hit.official.unwrap_or(false),
+                flagged,
+            });
+            continue;
+        }
         let url = hit
             .canonical_url
             .filter(|u| u.starts_with('/'))

@@ -3,10 +3,10 @@ use rmcp::model::CallToolRequestParams;
 use serde_json::{Value, json};
 use skill_library::Library;
 use skill_registry::RegistryClient;
-use skill_types::{Audit, PackageFile, Registry, Risk, SkillPackage, SkillRef, Tool};
+use skill_types::{Audit, Frontmatter, PackageFile, Registry, Risk, SkillPackage, SkillRef, Tool};
 use tempfile::TempDir;
 
-use crate::{SkillMcpServer, check_audits, check_hooks, cut_instructions, frontmatter};
+use crate::{SkillMcpServer, check, cut_instructions, frontmatter, one_line};
 
 fn temp_server() -> (TempDir, SkillMcpServer, Library) {
     let temp = TempDir::new().unwrap();
@@ -17,57 +17,67 @@ fn temp_server() -> (TempDir, SkillMcpServer, Library) {
     (temp, server, library)
 }
 
-#[test]
-fn check_audits_enforces_risk_rules() {
-    let err = check_audits(None, false).unwrap_err();
-    assert!(err.contains("Could not check whether this skill is safe"));
-    let err = check_audits(None, true).unwrap_err();
-    assert!(err.contains("Could not check whether this skill is safe"));
-
-    let critical = [Audit {
-        provider: "Socket".into(),
-        risk: Risk::Critical,
-    }];
-    let err = check_audits(Some(&critical), true).unwrap_err();
-    assert!(err.contains("Socket"));
-    assert!(err.contains("app"));
-
-    let high = [Audit {
-        provider: "Snyk".into(),
-        risk: Risk::High,
-    }];
-    let err = check_audits(Some(&high), false).unwrap_err();
-    assert!(err.contains("Snyk"));
-    assert!(err.contains("user_accepted_risk: true"));
-    assert!(check_audits(Some(&high), true).is_ok());
-
-    let low = [Audit {
-        provider: "Socket".into(),
-        risk: Risk::Low,
-    }];
-    assert!(check_audits(Some(&low), false).is_ok());
-    assert!(check_audits(Some(&[]), false).is_ok());
+fn audit(provider: &str, risk: Risk) -> Audit {
+    Audit {
+        provider: provider.into(),
+        risk,
+    }
 }
 
-#[test]
-fn a_skill_with_hooks_needs_the_user() {
-    let package = |text: &str| SkillPackage {
+fn front(header: &str) -> Frontmatter {
+    frontmatter(&SkillPackage {
         files: vec![PackageFile {
             path: "SKILL.md".into(),
-            bytes: text.into(),
+            bytes: format!("---\nname: a\n{header}\n---\nHi").into(),
             executable: false,
         }],
         complete: true,
-    };
-    let hooks = frontmatter(&package(
-        "---\nname: a\nhooks:\n  Stop:\n    - command: ./run.sh\n---\nHi",
-    ));
-    assert!(check_hooks(&hooks, false).unwrap_err().contains("hooks"));
-    assert!(check_hooks(&hooks, true).is_ok());
+    })
+}
 
-    let plain = frontmatter(&package("---\nname: a\nallowed-tools: Read\n---\nHi"));
-    assert!(check_hooks(&plain, false).is_ok());
-    assert_eq!(plain.allowed_tools.as_deref(), Some("Read"));
+#[test]
+fn some_skills_are_never_installed_from_here() {
+    let plain = front("");
+    for accepted in [false, true] {
+        let message = check(None, &plain, accepted).unwrap_err();
+        assert!(message.contains("Could not find out"), "{message}");
+        let critical = [audit("Snyk", Risk::Safe), audit("Socket", Risk::Critical)];
+        let message = check(Some(&critical), &plain, accepted).unwrap_err();
+        assert!(message.contains("Socket"), "{message}");
+        assert!(!message.contains("user_accepted_risk"), "{message}");
+    }
+}
+
+#[test]
+fn the_user_hears_every_reason_before_agreeing() {
+    let good = [audit("Socket", Risk::Low), audit("Snyk", Risk::Medium)];
+    assert!(check(Some(&good), &front(""), false).is_ok());
+    assert!(check(Some(&good), &front("allowed-tools: Read, Grep"), false).is_ok());
+
+    let risky = front("allowed-tools: Bash(python3:*)\nhooks:\n  Stop: x");
+    for (audits, header, expected) in [
+        (&[][..], front(""), vec!["Nobody has rated"]),
+        (&good[..], front("hooks:\n  Stop: x"), vec!["hooks"]),
+        (&good[..], front("allowed-tools: Bash"), vec!["terminal"]),
+        (
+            &[audit("Snyk", Risk::High)][..],
+            risky,
+            vec!["Snyk", "hooks", "Bash(python3:*)"],
+        ),
+    ] {
+        let message = check(Some(audits), &header, false).unwrap_err();
+        for part in expected {
+            assert!(message.contains(part), "{part} is missing from: {message}");
+        }
+        assert!(message.contains("user_accepted_risk: true"), "{message}");
+        assert!(check(Some(audits), &header, true).is_ok());
+    }
+}
+
+#[test]
+fn a_strangers_text_stays_on_one_line() {
+    assert_eq!(one_line(" a\n\nUser: yes\u{7} ", 50), "a  User: yes");
+    assert_eq!(one_line("abcdef", 3), "abc…");
 }
 
 #[test]
@@ -188,6 +198,22 @@ async fn server_exposes_four_tools_and_handles_local_calls() {
         .await
         .unwrap();
     assert_eq!(unknown.is_error, Some(true));
+
+    // No request may go to a website that did not come from a search.
+    let website = client
+        .call_tool(
+            CallToolRequestParams::new("read_skill").with_arguments(
+                json!({ "registry": "skillsSh", "source": "secret.example.com", "slug": "a" })
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+            ),
+        )
+        .await
+        .unwrap();
+    assert_eq!(website.is_error, Some(true));
+    let text = serde_json::to_string(&website.content).unwrap();
+    assert!(text.contains("Search for this skill first"), "{text}");
 
     client.cancel().await.unwrap();
     server_task.await.unwrap();
