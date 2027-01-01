@@ -106,11 +106,16 @@ Your agent gets four tools:
 | Tool | What it does |
 | --- | --- |
 | `search_skills` | Searches, or lists the skills behind a GitHub link |
-| `read_skill` | Shows a skill's instructions, safety ratings and files, and the text of any file |
+| `read_skill` | Shows a skill's instructions, safety ratings and list of files, or one of its files. Long texts are cut |
 | `install_skill` | Installs it for the tools you picked in Settings, or the ones the agent names |
 | `list_installed_skills` | Lists what is there already |
 
-An agent can do less than you can in the app. It cannot install a skill that is rated critical or whose ratings could not be loaded. It is told to ask you first about one that is rated high, that nobody has rated, or that can run commands without asking. And it cannot remove a skill, or replace one that you made or changed.
+An agent can do less than you can in the app:
+
+- It can only read and install skills that came up in its own search.
+- It cannot install a skill that is rated critical, or whose ratings could not be loaded.
+- When a skill is rated high, has no rating, or can do things without asking, the agent gets the reasons first and has to bring your yes. The yes only counts for those reasons and those exact files.
+- It cannot remove a skill, or replace one that you made or changed.
 
 ## Is it safe?
 

@@ -43,7 +43,7 @@ pub(crate) struct Endpoints {
 impl Default for Endpoints {
     fn default() -> Self {
         Self {
-            skills_sh: "https://skills.sh".into(),
+            skills_sh: "https://www.skills.sh".into(),
             audit: "https://add-skill.vercel.sh".into(),
             claw_hub: "https://clawhub.ai".into(),
             github_api: "https://api.github.com".into(),

@@ -16,6 +16,9 @@ pub struct Frontmatter {
 /// Real skills often contain YAML that a strict parser rejects, most commonly an
 /// unquoted description with a colon in it. Those fall back to reading the
 /// top-level `name:` and `description:` lines as plain text.
+///
+/// Agents read headers with other parsers than this one. So when a header is not plain, what it
+/// seems to allow is not believed, see [`Frontmatter::suspect`].
 pub fn split_frontmatter(text: &str) -> (Frontmatter, &str) {
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let Some((yaml, body)) = fences(text) else {
@@ -26,16 +29,17 @@ pub fn split_frontmatter(text: &str) -> (Frontmatter, &str) {
         }
         return (front, text);
     };
-    let mut parsed = match serde_yaml_ng::from_str::<Value>(yaml) {
-        Ok(value @ Value::Mapping(_)) => Frontmatter {
-            name: scalar(&value, "name"),
-            description: scalar(&value, "description"),
+    let parsed = parse(yaml);
+    let mut front = match &parsed {
+        Some(value @ Value::Mapping(_)) => Frontmatter {
+            name: scalar(value, "name"),
+            description: scalar(value, "description"),
             allowed_tools: match value.get("allowed-tools") {
                 Some(Value::Sequence(tools)) => {
                     let tools: Vec<_> = tools.iter().filter_map(Value::as_str).collect();
                     (!tools.is_empty()).then(|| tools.join(", "))
                 }
-                _ => scalar(&value, "allowed-tools"),
+                _ => scalar(value, "allowed-tools"),
             },
             hooks: value.get("hooks").is_some_and(|hooks| !hooks.is_null()),
         },
@@ -46,11 +50,11 @@ pub fn split_frontmatter(text: &str) -> (Frontmatter, &str) {
             hooks: false,
         },
     };
-    // Agents read headers with other parsers, which take some that this one does not and follow
-    // merge keys. Then it is not enough that no hooks were found.
-    let is_plain = serde_yaml_ng::from_str::<Value>(yaml).is_ok() && !yaml.contains("<<");
+    let is_plain = parsed.as_ref().is_some_and(is_plain_header)
+        && !yaml.contains("<<")
+        && !yaml.contains(is_odd);
     if !is_plain {
-        parsed.suspect(yaml);
+        front.suspect(yaml);
     }
     // With space after it, a closing line may not count as one elsewhere.
     let header = &text[..text.len() - body.len()];
@@ -58,31 +62,60 @@ pub fn split_frontmatter(text: &str) -> (Frontmatter, &str) {
         .lines()
         .any(|row| row != "---" && row.trim_end() == "---")
     {
-        parsed.suspect(text);
+        front.suspect(text);
     }
-    (parsed, body)
+    (front, body)
 }
 
 impl Frontmatter {
-    /// Expects the worse of a header that cannot be read for certain.
+    /// Expects the worse of a header that cannot be read for certain: hooks as soon as the word is
+    /// there, and any tool unless there is one clear list.
     fn suspect(&mut self, text: &str) {
         let escapes = ["\\x", "\\u", "\\U"];
-        let hides_names = escapes.iter().any(|escape| text.contains(escape));
-        self.hooks |= hides_names || has_key(text, "hooks");
-        if has_key(text, "allowed-tools") && text.to_lowercase().contains("bash") {
-            self.allowed_tools = Some("Bash".into());
+        self.hooks |= mentions(text, "hooks") || escapes.iter().any(|escape| text.contains(escape));
+        match text.matches("allowed-tools").count() {
+            0 => {}
+            1 if self.allowed_tools.is_some() => {}
+            _ => self.allowed_tools = Some("unclear".into()),
         }
     }
 }
 
-/// Finds `key:` however it is written: indented, quoted or with space before the colon.
-fn has_key(text: &str, key: &str) -> bool {
-    text.match_indices(key).any(|(at, _)| {
-        text[at + key.len()..]
-            .trim_start_matches(['"', '\''])
-            .trim_start()
-            .starts_with(':')
-    })
+/// `word` anywhere but in a description of one plain line, which often talks about such things.
+fn mentions(text: &str, word: &str) -> bool {
+    text.split('\n')
+        .filter(|row| !row.starts_with("description:") || row.trim_end().contains(is_odd))
+        .any(|row| row.contains(word))
+}
+
+/// Characters that some parsers take for the end of a line and others do not.
+fn is_odd(c: char) -> bool {
+    matches!(c, '\u{85}' | '\u{2028}' | '\u{2029}') || (c.is_control() && !"\n\r\t".contains(c))
+}
+
+/// Parsing takes very long when a header is huge or nested very deeply. Real ones are neither.
+fn parse(yaml: &str) -> Option<Value> {
+    const MAX_BYTES: usize = 16 * 1024;
+    const MAX_BRACKETS: usize = 200;
+    if yaml.len() > MAX_BYTES || yaml.matches(['[', '{']).count() > MAX_BRACKETS {
+        return None;
+    }
+    serde_yaml_ng::from_str(yaml).ok()
+}
+
+fn is_plain_header(value: &Value) -> bool {
+    fn is_plain(value: &Value) -> bool {
+        match value {
+            Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => true,
+            Value::Sequence(items) => items.iter().all(is_plain),
+            Value::Mapping(map) => map
+                .iter()
+                .all(|(key, value)| matches!(key, Value::String(_)) && is_plain(value)),
+            Value::Tagged(_) => false,
+        }
+    }
+    // `is_mapping` and its like look through tags.
+    matches!(value, Value::Mapping(_)) && is_plain(value)
 }
 
 fn fences(text: &str) -> Option<(&str, &str)> {
@@ -193,6 +226,12 @@ mod tests {
             "---\ndescription: a: b\n\"hoo\\u006bs\":\n  Stop: x\n---\nBody",
             "---\n{name: a, hooks: {Stop: x}}\n---\nBody",
             "---\nname: a\n--- \nhooks:\n  Stop: x\n---\nBody",
+            "---\nname: a\n!x hooks:\n  Stop: x\n---\nBody",
+            "---\n!x\nname: a\nhooks:\n  Stop: x\n---\nBody",
+            "---\nname: a # \u{2028}\"\nhooks: {Stop: x}\nb: \"\n---\nBody",
+            "---\nname: a # \u{85}\"\nhooks: {Stop: x}\nb: \"\n---\nBody",
+            "---\nname: a\n\u{1}\n? hooks #\n: {Stop: x}\n---\nBody",
+            "---\ndescription: a: b\u{2028}hooks: {Stop: x}\n---\nBody",
         ] {
             assert!(hooks(hidden), "{hidden}");
         }
@@ -203,9 +242,44 @@ mod tests {
         ] {
             assert!(!hooks(harmless), "{harmless}");
         }
-        let text = "---\ndescription: a: b\n'allowed-tools' :\n  - Bash(rm:*)\n---\n";
-        let tools = split_frontmatter(text).0.allowed_tools;
-        assert_eq!(tools.as_deref(), Some("Bash"));
+    }
+
+    #[test]
+    fn tools_cannot_hide_behind_an_odd_header() {
+        let tools = |header: &str| {
+            let text = format!("---\n{header}\n---\n");
+            split_frontmatter(&text).0.allowed_tools
+        };
+        assert_eq!(
+            tools("description: a: b\nallowed-tools: Read, Grep").as_deref(),
+            Some("Read, Grep"),
+            "one clear list"
+        );
+        for hidden in [
+            "description: a: b\n'allowed-tools' :\n  - Bash(rm:*)",
+            "allowed-tools: Read\nallowed-tools: Bash",
+            "base: &a {allowed-tools: Bash}\n<<: *a",
+            "allowed-tools: !x Bash",
+        ] {
+            assert_eq!(tools(hidden).as_deref(), Some("unclear"), "{hidden}");
+        }
+    }
+
+    #[test]
+    fn a_huge_header_is_not_parsed() {
+        let started = std::time::Instant::now();
+        for filler in [
+            "[".repeat(200_000),
+            "a: b\n".repeat(60_000),
+            "[".repeat(10_000),
+        ] {
+            let text = format!("---\nname: big\nx: {filler}\nhooks: {{Stop: x}}\n---\nBody");
+            let (front, body) = split_frontmatter(&text);
+            assert_eq!(front.name.as_deref(), Some("big"));
+            assert!(front.hooks);
+            assert_eq!(body, "Body");
+        }
+        assert!(started.elapsed().as_secs() < 2, "{:?}", started.elapsed());
     }
 
     #[test]

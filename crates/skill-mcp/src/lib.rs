@@ -4,6 +4,7 @@
 mod tests;
 
 use std::collections::HashSet;
+use std::hash::{BuildHasher, RandomState};
 use std::ops::Not;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -37,8 +38,6 @@ const UNTRUSTED_NOTE: &str = "Written by strangers and not checked by Download A
 const INSTALL_NEXT: &str =
     "New sessions find this skill by themselves. To use it now, read SKILL.md in the folder above.";
 
-type SharedLibrary = Arc<Mutex<Library>>;
-
 /// Runs the MCP server over stdin and stdout until the client closes stdin.
 pub fn serve(app_id: &str) -> Result<(), Box<dyn std::error::Error>> {
     let home = dirs::home_dir().ok_or("Could not find the home folder.")?;
@@ -46,39 +45,26 @@ pub fn serve(app_id: &str) -> Result<(), Box<dyn std::error::Error>> {
         .ok_or("Could not find the app data folder.")?
         .join(app_id);
 
-    // Another copy of the app may be busy, and an agent should not have to wait for that.
-    let clean_up = {
-        let (home, data) = (home.clone(), data.clone());
-        std::thread::spawn(move || drop(Library::new(home, data)))
-    };
-
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
-    let served = runtime.block_on(async move {
-        let server = SkillMcpServer::new(RegistryClient::new(), Library::open(home, data));
+    runtime.block_on(async move {
+        let server = SkillMcpServer::new(RegistryClient::new(), Library::new(home, data));
         let service = server.serve(rmcp::transport::io::stdio_pipes()).await?;
         service.waiting().await?;
         Ok(())
-    });
-    let _ = clean_up.join();
-    served
+    })
 }
 
+/// Disk work blocks, so it runs off the async threads.
 async fn on_disk<T: Send + 'static>(
-    library: &SharedLibrary,
+    library: &Arc<Library>,
     work: impl FnOnce(&Library) -> skill_types::Result<T> + Send + 'static,
 ) -> skill_types::Result<T> {
     let library = library.clone();
-    tokio::task::spawn_blocking(move || {
-        work(
-            &library
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner()),
-        )
-    })
-    .await
-    .map_err(|err| SkillError::Other(err.to_string()))?
+    tokio::task::spawn_blocking(move || work(&library))
+        .await
+        .map_err(|err| SkillError::Other(err.to_string()))?
 }
 
 fn tool_ok(value: impl Serialize) -> Result<CallToolResult, ErrorData> {
@@ -115,13 +101,12 @@ pub(crate) fn one_line(text: &str, max_chars: usize) -> String {
     line
 }
 
-/// Why a skill is not installed right away. Everything is said at once, so that one yes from the
-/// user covers all of it.
-pub(crate) fn check(
+/// What the user has to agree to before this is installed. An error means that it is not
+/// installed from here at all.
+pub(crate) fn concerns(
     audits: Option<&[Audit]>,
     front: &Frontmatter,
-    user_accepted_risk: bool,
-) -> Result<(), String> {
+) -> Result<Vec<String>, String> {
     let Some(audits) = audits else {
         return Err(
             "Could not find out whether this skill is safe, so it was not installed. Try again later, or let the user install it from the app."
@@ -135,41 +120,42 @@ pub(crate) fn check(
         ));
     }
 
-    let mut reasons: Vec<String> = audits
+    let mut concerns: Vec<String> = audits
         .iter()
-        .filter(|audit| audit.risk == Risk::High)
-        .map(|audit| format!("{} rates it as a high risk.", audit.provider))
+        .filter_map(|Audit { provider, risk }| match risk {
+            Risk::High => Some(format!("{provider} rates it as a high risk.")),
+            Risk::Unknown => Some(format!("The rating by {provider} could not be read.")),
+            _ => None,
+        })
         .collect();
     if audits.is_empty() {
-        reasons.push("Nobody has rated its safety.".into());
+        concerns.push("Nobody has rated its safety.".into());
     }
     if front.hooks {
-        reasons.push(
+        concerns.push(
             "It can run its own commands whenever the agent does certain things (hooks).".into(),
         );
     }
     if let Some(tools) = front
         .allowed_tools
         .as_deref()
-        .filter(|tools| runs_commands(tools))
+        .filter(|tools| !only_looks(tools))
     {
-        reasons.push(format!(
-            "It may run terminal commands without asking (allowed-tools: {}).",
+        concerns.push(format!(
+            "It may use these tools without asking: {}.",
             one_line(tools, MAX_NAME_CHARS)
         ));
     }
-    if reasons.is_empty() || user_accepted_risk {
-        return Ok(());
-    }
-    Err(format!(
-        "Not installed yet. Tell the user this and ask whether to go on: {} Call again with user_accepted_risk: true only if they say yes.",
-        reasons.join(" ")
-    ))
+    Ok(concerns)
 }
 
-fn runs_commands(allowed_tools: &str) -> bool {
-    let tools = allowed_tools.to_lowercase();
-    tools.contains("bash") || tools.contains("shell") || tools.contains('*')
+/// Whether `allowed-tools` has nothing in it that can change or run something.
+fn only_looks(allowed_tools: &str) -> bool {
+    const HARMLESS: [&str; 6] = ["Read", "Grep", "Glob", "LS", "WebSearch", "TodoWrite"];
+    allowed_tools
+        .split(|c: char| c == ',' || c.is_whitespace())
+        .filter(|tool| !tool.is_empty())
+        .all(|tool| HARMLESS.contains(&tool))
 }
 
 fn frontmatter(package: &SkillPackage) -> Frontmatter {
@@ -253,8 +239,8 @@ struct InstallParams {
     slug: String,
     /// Tools to install for ("claude", "codex", "antigravity", "t3Code", "shared"); omit to use the user's settings.
     install_for: Option<Vec<ToolParam>>,
-    /// Set to true only after the user agreed to what an earlier call refused.
-    user_accepted_risk: Option<bool>,
+    /// The code from an earlier answer to this call. Pass it only after the user said yes to everything in that answer.
+    confirm: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -344,9 +330,14 @@ struct InstalledItem {
 #[derive(Clone)]
 pub(crate) struct SkillMcpServer {
     client: RegistryClient,
-    library: SharedLibrary,
-    /// Websites that came up in a search.
-    hosts: Arc<Mutex<HashSet<String>>>,
+    library: Arc<Library>,
+    /// The library locks a file for this, which not every disk can do.
+    installing: Arc<tokio::sync::Mutex<()>>,
+    /// What came up in a search.
+    found: Arc<Mutex<HashSet<SkillRef>>>,
+    /// Makes the codes for a yes. They only work in this process, so nobody can know one before
+    /// the user was asked.
+    codes: RandomState,
     tool_router: ToolRouter<Self>,
 }
 
@@ -354,32 +345,44 @@ impl SkillMcpServer {
     pub(crate) fn new(client: RegistryClient, library: Library) -> Self {
         Self {
             client,
-            library: Arc::new(Mutex::new(library)),
-            hosts: Arc::default(),
+            library: Arc::new(library),
+            installing: Arc::default(),
+            found: Arc::default(),
+            codes: RandomState::new(),
             tool_router: Self::tool_router(),
         }
     }
 
-    /// The skill an agent named. A website has to come from a search: opening any address an agent
-    /// was talked into would let a stranger's text send things there.
+    /// The skill an agent named. It has to come from a search, exactly as listed: a skill's text
+    /// could otherwise talk an agent into asking for another spelling with no ratings, or into
+    /// opening an address that sends something to a stranger.
     fn skill(
         &self,
         registry: RegistryParam,
         source: String,
         slug: String,
     ) -> Result<SkillRef, &'static str> {
-        let registry = Registry::from(registry);
-        if registry == Registry::SkillsSh && !source.contains('/') {
-            let hosts = self.hosts.lock().unwrap_or_else(|err| err.into_inner());
-            if !hosts.contains(&source) {
-                return Err("Search for this skill first, and copy its source from the result.");
-            }
-        }
-        Ok(SkillRef {
-            registry,
+        let skill = SkillRef {
+            registry: registry.into(),
             source,
             slug,
-        })
+        };
+        let found = self.found.lock().unwrap_or_else(|err| err.into_inner());
+        if found.contains(&skill) {
+            Ok(skill)
+        } else {
+            Err("Search for this skill first, and copy registry, source and slug from the result.")
+        }
+    }
+
+    /// Ties a yes to what the user was told and to exactly these files.
+    pub(crate) fn code(&self, skill: &SkillRef, package: &SkillPackage, told: &[String]) -> String {
+        let files: Vec<_> = package
+            .files
+            .iter()
+            .map(|file| (&file.path, &file.bytes, file.executable))
+            .collect();
+        format!("{:016x}", self.codes.hash_one((skill, files, told)))
     }
 }
 
@@ -432,17 +435,10 @@ impl SkillMcpServer {
                 Err(err) => return tool_err(err.to_string()),
             };
 
-        self.hosts
+        self.found
             .lock()
             .unwrap_or_else(|err| err.into_inner())
-            .extend(
-                results
-                    .skills
-                    .iter()
-                    .map(|s| &s.skill)
-                    .filter(|s| s.registry == Registry::SkillsSh && !s.source.contains('/'))
-                    .map(|s| s.source.clone()),
-            );
+            .extend(results.skills.iter().map(|found| found.skill.clone()));
 
         let skills = results
             .skills
@@ -476,7 +472,7 @@ impl SkillMcpServer {
 
     #[tool(
         name = "read_skill",
-        description = "Read a skill before installing it: its SKILL.md, list of files, safety ratings, allowed tools and hooks. With `file`, read one of its other files, such as a script.",
+        description = "Read a skill before installing it: its SKILL.md, list of files, safety ratings, allowed tools and hooks. With `file`, read one of its other files, such as a script. Long texts are cut.",
         annotations(read_only_hint = true, open_world_hint = true)
     )]
     async fn read_skill(
@@ -500,6 +496,9 @@ impl SkillMcpServer {
         let audits_unavailable = detail.audits.is_none();
         let files_cut = detail.files.len() > MAX_LISTED_FILES;
         detail.files.truncate(MAX_LISTED_FILES);
+        for file in &mut detail.files {
+            file.path = one_line(&file.path, MAX_DESCRIPTION_CHARS);
+        }
 
         tool_ok(ReadOutput {
             name: one_line(&detail.summary.name, MAX_NAME_CHARS),
@@ -514,7 +513,9 @@ impl SkillMcpServer {
             files_cut,
             audits: detail.audits,
             audits_unavailable,
-            allowed_tools: detail.allowed_tools,
+            allowed_tools: detail
+                .allowed_tools
+                .map(|tools| one_line(&tools, MAX_DESCRIPTION_CHARS)),
             hooks: detail.hooks,
             missing_files: !detail.complete,
             note: UNTRUSTED_NOTE,
@@ -523,7 +524,7 @@ impl SkillMcpServer {
 
     #[tool(
         name = "install_skill",
-        description = "Check audits, download and install a skill without replacing existing user files.",
+        description = "Install a skill that came up in a search. When there is something the user should know first, it is not installed yet: tell them, and call again with the code if they agree. Never replaces a skill that the user made or changed.",
         annotations(
             read_only_hint = false,
             destructive_hint = false,
@@ -551,14 +552,28 @@ impl SkillMcpServer {
             Err(err) => return tool_err(err.to_string()),
         };
         let front = frontmatter(&package);
-        let accepted = params.user_accepted_risk.unwrap_or(false);
-        if let Err(message) = check(audits.as_deref(), &front, accepted) {
-            return tool_err(message);
+        let told = match concerns(audits.as_deref(), &front) {
+            Ok(told) => told,
+            Err(message) => return tool_err(message),
+        };
+        if !told.is_empty() {
+            let code = self.code(&skill_ref, &package, &told);
+            if params.confirm.as_ref() != Some(&code) {
+                let start = match params.confirm {
+                    Some(_) => "Not installed, because this is not what the user agreed to.",
+                    None => "Not installed yet.",
+                };
+                return tool_err(format!(
+                    "{start} Tell the user all of this and ask whether to go on: {} Only if they say yes, call again with confirm: \"{code}\".",
+                    told.join(" ")
+                ));
+            }
         }
         let audits = audits.unwrap_or_default();
 
         let complete = package.complete;
         let install_ref = skill_ref.clone();
+        let _installing = self.installing.lock().await;
         let installed = match on_disk(&self.library, move |lib| match tools {
             Some(tools) => lib.install_for(&tools, &install_ref, &package, false),
             None => lib.install(&install_ref, &package, false),

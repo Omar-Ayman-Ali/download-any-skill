@@ -7,11 +7,11 @@ mod validate;
 mod tests;
 
 use std::collections::{BTreeMap, HashSet};
-use std::fs;
+use std::fs::{self, TryLockError};
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use skill_types::{
     Agent, AgentFolder, FileInfo, InstalledDetail, InstalledSkill, Placement, Result, Settings,
@@ -37,6 +37,7 @@ const TEMP_PREFIX: &str = ".download-any-skill-tmp-";
 /// The skill being replaced waits next to its place under this name. It belongs to the user, so
 /// it is never deleted.
 const ASIDE_PREFIX: &str = ".download-any-skill-old-";
+const LOCK_PATIENCE: Duration = Duration::from_secs(20);
 const STALE_TEMP_AGE: Duration = Duration::from_secs(60 * 60);
 
 pub struct Library {
@@ -48,18 +49,13 @@ pub struct Library {
 impl Library {
     /// `home` holds the agents' skill folders. `data` is this app's own folder.
     pub fn new(home: PathBuf, data: PathBuf) -> Self {
-        let lib = Self::open(home, data);
-        lib.clean_up_after_a_crash();
-        lib
-    }
-
-    /// Like `new`, without waiting for another copy of the app to finish what it is doing.
-    pub fn open(home: PathBuf, data: PathBuf) -> Self {
-        Self {
+        let lib = Self {
             home,
             data,
             trash: Arc::new(SystemTrash),
-        }
+        };
+        lib.clean_up_after_a_crash();
+        lib
     }
 
     #[cfg(test)]
@@ -251,7 +247,7 @@ impl Library {
                 "Choose at least one folder to install skills into.".into(),
             ));
         }
-        let _lock = self.lock();
+        let _lock = self.lock(LOCK_PATIENCE)?;
         let package = &without_plugin(package);
         let skill_md_bytes = validate_package(package)?;
         let text = String::from_utf8_lossy(skill_md_bytes);
@@ -425,7 +421,7 @@ impl Library {
     }
 
     pub fn remove(&self, id: &str) -> Result<()> {
-        let _lock = self.lock();
+        let _lock = self.lock(LOCK_PATIENCE)?;
         let skill = self
             .list()?
             .into_iter()
@@ -499,18 +495,37 @@ impl Library {
         let _ = write_manifest(&self.data, &manifest);
     }
 
-    /// Keeps a second copy of the app from touching skills while this one does, until the file is
+    /// Keeps other copies of the app from touching skills while this one does, until the file is
     /// dropped. Some disks cannot lock files, and that is no reason to stop working.
-    fn lock(&self) -> Option<fs::File> {
-        fs::create_dir_all(&self.data).ok()?;
-        let file = fs::File::create(self.data.join("lock")).ok()?;
-        file.lock().ok()?;
-        Some(file)
+    fn lock(&self, patience: Duration) -> Result<Option<fs::File>> {
+        let file =
+            fs::create_dir_all(&self.data).and_then(|()| fs::File::create(self.data.join("lock")));
+        let Ok(file) = file else {
+            return Ok(None);
+        };
+        let started = Instant::now();
+        loop {
+            match file.try_lock() {
+                Ok(()) => return Ok(Some(file)),
+                Err(TryLockError::Error(_)) => return Ok(None),
+                Err(TryLockError::WouldBlock) if started.elapsed() < patience => {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                Err(TryLockError::WouldBlock) => {
+                    return Err(SkillError::Disk(
+                        "Another copy of the app is busy with your skills. Try again in a moment."
+                            .into(),
+                    ));
+                }
+            }
+        }
     }
 
     fn clean_up_after_a_crash(&self) {
-        // What a running install put aside is not left over.
-        let _lock = self.lock();
+        // What a running install put aside is not left over. The next start can look again.
+        let Ok(_lock) = self.lock(Duration::ZERO) else {
+            return;
+        };
         let now = SystemTime::now();
         for agent in AGENTS {
             let dir = self.agent_dir(agent);

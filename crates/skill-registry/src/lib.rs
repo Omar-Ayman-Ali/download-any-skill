@@ -10,7 +10,7 @@ mod well_known;
 #[cfg(test)]
 mod tests;
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::pin::pin;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -39,6 +39,7 @@ struct SummaryMeta {
     installs: Option<u64>,
     official: bool,
     from_popular: bool,
+    flagged: bool,
 }
 
 #[derive(Clone)]
@@ -417,34 +418,14 @@ impl RegistryClient {
                     )
                     .await?
                 };
-                let audits = self.ratings(skill, md.as_deref()).await.ok();
+                let audits = self.ratings_soon(skill, md.as_deref()).await;
                 (md, files, complete, audits, None)
             }
             Registry::SkillsSh => {
                 if let Some((owner, repo)) = split_owner_repo(&skill.source) {
-                    // Nearly every skill is rated under the name it was found by, so ask early.
-                    let names = rated_names(&skill.slug, None);
-                    let (meta_res, early) = tokio::join!(
-                        self.detail_skills_sh_github(skill, owner, repo),
-                        skills_sh::audits_from_service(
-                            &self.inner.http,
-                            &self.inner.endpoints.audit,
-                            owner,
-                            repo,
-                            &names,
-                        )
-                    );
-                    let (md, files, complete) = meta_res?;
-                    let own_name = md.as_deref().and_then(|t| split_frontmatter(t).0.name);
-                    let audits = match early {
-                        Ok(audits)
-                            if !audits.is_empty()
-                                && rated_names(&skill.slug, own_name.as_deref()) == names =>
-                        {
-                            Some(audits)
-                        }
-                        _ => self.ratings(skill, md.as_deref()).await.ok(),
-                    };
+                    let (md, files, complete) =
+                        self.detail_skills_sh_github(skill, owner, repo).await?;
+                    let audits = self.ratings_soon(skill, md.as_deref()).await;
                     (md, files, complete, audits, None)
                 } else if let Some(package) = self.cached_package(skill) {
                     let (md, files, complete) = package_parts(&package);
@@ -713,6 +694,34 @@ impl RegistryClient {
     }
 
     async fn ratings(&self, skill: &SkillRef, skill_md: Option<&str>) -> Result<Vec<Audit>> {
+        let mut audits = self.published_ratings(skill, skill_md).await?;
+        // ClawHub also lists skills from skills.sh, and its warnings are only in its search results.
+        if skill.registry == Registry::SkillsSh
+            && self
+                .cached_summary(skill)
+                .is_some_and(|known| known.flagged)
+        {
+            audits.push(Audit {
+                provider: "ClawHub".into(),
+                risk: Risk::Critical,
+            });
+        }
+        Ok(audits)
+    }
+
+    /// For a page that someone is waiting for. `None` when the ratings could not be loaded.
+    async fn ratings_soon(&self, skill: &SkillRef, skill_md: Option<&str>) -> Option<Vec<Audit>> {
+        tokio::time::timeout(Duration::from_secs(8), self.ratings(skill, skill_md))
+            .await
+            .ok()?
+            .ok()
+    }
+
+    async fn published_ratings(
+        &self,
+        skill: &SkillRef,
+        skill_md: Option<&str>,
+    ) -> Result<Vec<Audit>> {
         let (owner, repo, git_ref, asked) = match skill.registry {
             Registry::ClawHub => {
                 return claw_hub::audits(
@@ -945,6 +954,7 @@ impl RegistryClient {
                     installs,
                     official: existing.official || item.official,
                     from_popular: existing.from_popular || from_popular,
+                    flagged: existing.flagged || item.flagged,
                 },
             );
         }
@@ -972,7 +982,7 @@ fn rated_names(asked: &str, own_name: Option<&str>) -> Vec<String> {
     let mut names = Vec::with_capacity(4);
     for name in [Some(asked), own_name].into_iter().flatten() {
         for name in [name.trim().to_owned(), normalize_skill_name(name.trim())] {
-            if !name.is_empty() && !names.contains(&name) {
+            if !matches!(name.as_str(), "" | "." | "..") && !names.contains(&name) {
                 names.push(name);
             }
         }
@@ -1073,8 +1083,7 @@ fn merge_results(
     let (sh_exact, sh_rest): (Vec<_>, Vec<_>) = sh.into_iter().partition(is_exact);
     let (ch_exact, ch_rest): (Vec<_>, Vec<_>) = ch.into_iter().partition(is_exact);
 
-    let mut seen = HashSet::new();
-    let mut skills = Vec::with_capacity(
+    let mut skills: Vec<SkillSummary> = Vec::with_capacity(
         github_skills.len() + sh_exact.len() + ch_exact.len() + sh_rest.len() + ch_rest.len(),
     );
 
@@ -1083,8 +1092,10 @@ fn merge_results(
         .chain(interleave(sh_exact, ch_exact))
         .chain(interleave(sh_rest, ch_rest))
     {
-        if seen.insert(item.skill.clone()) {
-            skills.push(item);
+        match skills.iter_mut().find(|known| known.skill == item.skill) {
+            // Both directories can list the same skill, and a warning by either one counts.
+            Some(known) => known.flagged |= item.flagged,
+            None => skills.push(item),
         }
     }
 

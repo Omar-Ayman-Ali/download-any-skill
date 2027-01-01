@@ -2,6 +2,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use skill_types::{
     Agent, PackageFile, Registry, Settings, SkillError, SkillPackage, SkillRef, Theme, Tool,
@@ -812,20 +813,24 @@ fn an_old_skill_is_not_trashed_when_the_new_one_was_lost() {
 }
 
 #[test]
-fn a_second_copy_of_the_app_waits_for_a_running_install() {
+fn a_second_copy_of_the_app_leaves_a_running_install_alone() {
     let env = Env::new();
     let aside = env
         .agent_dir(Agent::Claude)
         .join(".download-any-skill-old-pdf");
     fs::create_dir_all(&aside).unwrap();
-    let running = env.lib.lock().unwrap();
-    let (home, data, trash) = (env.home.clone(), env.data.clone(), env.trash.clone());
-    let second = std::thread::spawn(move || Library::with_trasher(home, data, trash));
-    std::thread::sleep(std::time::Duration::from_millis(100));
-    assert!(!second.is_finished());
+    let start = || Library::with_trasher(env.home.clone(), env.data.clone(), env.trash.clone());
+
+    let running = env.lib.lock(Duration::ZERO).unwrap().unwrap();
+    let second = start();
     assert!(aside.exists());
+    let busy = second.lock(Duration::from_millis(120)).unwrap_err();
+    assert!(busy.to_string().contains("busy"), "{busy}");
+    // Looking needs no lock.
+    second.list().unwrap();
+
     drop(running);
-    second.join().unwrap();
+    start();
     assert!(!aside.exists());
 }
 
@@ -1591,7 +1596,7 @@ fn folder_name_falls_back_to_slug_when_frontmatter_has_no_latin_letters() {
 #[cfg(unix)]
 #[test]
 fn library_new_cleans_only_stale_temp_dirs() {
-    use std::time::{Duration, SystemTime};
+    use std::time::SystemTime;
 
     let root = TempDir::new().unwrap();
     let home = root.path().join("home");

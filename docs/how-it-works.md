@@ -96,10 +96,12 @@ what an agent installed when it gets the focus.
   Those need a person, and the app has them.
 - What a skill says is a stranger's text in front of an agent, so every answer with such text says so, and names
   and descriptions are cut to one line of a sane length. File names in error messages are, too.
+- An agent can only name skills that came up in its search. That one rule ends a whole family of tricks: other
+  capitals, old repository names, paths, and addresses that a skill's text asks it to open.
 - Nobody sees the Safety section when an agent installs, so the rules are stricter than in the window. Critical
-  and unchecked skills are refused. A high rating, no rating, hooks and commands without asking need
-  `user_accepted_risk`, which the agent may only set after asking. All reasons come at once, so that one yes
-  covers them.
+  and unchecked skills are refused. For everything else that a person should know, the first call answers with all
+  reasons and a code, and the second call needs that code. It is made from the files, the reasons and a secret of
+  this process, so a yes cannot be used for anything else, and no text can contain it.
 - Some agents start servers without the user's own environment. Where `XDG_DATA_HOME` is set, pass it on, or the
   server keeps its own settings and list.
 - An installed skill is often needed right away, so the answer says where its `SKILL.md` is.
@@ -139,8 +141,9 @@ Skills are instructions and scripts from strangers.
   first, then ask about what came. `fetch_rated` is the only way to get something to install.
 - The audit service sometimes answers that it has nothing while skills.sh shows ratings, even critical ones. Only
   believe it when the skill's page says the same.
-- Agents read headers with other YAML parsers. When a header is not plain, expect hooks unless there is no sign
-  of them.
+- Agents read headers with other YAML parsers. When a header is not plain (tags, merge keys, odd line breaks, a
+  parse error, more than 16 kB), expect hooks as soon as the word is in it. Huge ones are not parsed at all: that
+  takes minutes.
 - Show audit results, the tools a skill pre-approves, and whether it has hooks. Only a `critical` result, or
   audits that could not be checked, adds a confirmation, so normal installs stay one click.
 

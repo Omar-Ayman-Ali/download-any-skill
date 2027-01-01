@@ -189,8 +189,11 @@ pub(crate) fn find_skill_md(files: &[DownloadFile]) -> Option<&DownloadFile> {
     })
 }
 
+/// The worst rating by each provider, over every name the skill goes by.
+///
 /// The audit service sometimes answers that it has nothing about a skill while skills.sh shows its
-/// ratings, even critical ones. So an empty answer only counts when the skill's page agrees.
+/// ratings, even critical ones. So a name without an answer only counts as unrated when its page
+/// on skills.sh says so, too.
 pub(crate) async fn audits_for_names(
     http: &HttpClient,
     endpoints: &Endpoints,
@@ -198,94 +201,135 @@ pub(crate) async fn audits_for_names(
     repo: &str,
     names: &[String],
 ) -> Result<Vec<Audit>> {
-    let found = audits_from_service(http, &endpoints.audit, owner, repo, names).await?;
-    if !found.is_empty() {
-        return Ok(found);
-    }
+    let mut known = audits_from_service(http, &endpoints.audit, owner, repo, names).await?;
+    let mut all = Vec::new();
     for name in names {
-        let fut = audits_from_pages(http, &endpoints.skills_sh, owner, repo, name);
-        let found = tokio::time::timeout(Duration::from_secs(10), fut)
-            .await
-            .map_err(|_| SkillError::Offline("The audit check timed out.".into()))??;
-        if !found.is_empty() {
-            return Ok(found);
+        if let Some(audits) = known.remove(name).filter(|audits| !audits.is_empty()) {
+            all.extend(audits);
+            continue;
+        }
+        let Some(page) = ratings_page(http, &endpoints.skills_sh, owner, repo, name).await? else {
+            continue;
+        };
+        all.extend(page.audits);
+        // The service is strict about capitals and the page is not, so ask again in its words.
+        if (page.owner.as_str(), page.repo.as_str(), &page.name) != (owner, repo, name) {
+            let names = [page.name];
+            let again =
+                audits_from_service(http, &endpoints.audit, &page.owner, &page.repo, &names);
+            all.extend(again.await?.into_values().flatten());
         }
     }
-    Ok(Vec::new())
+    Ok(worst(all))
 }
 
-async fn audits_from_pages(
+struct RatingsPage {
+    owner: String,
+    repo: String,
+    name: String,
+    audits: Vec<Audit>,
+}
+
+/// What a skill's page on skills.sh says. `None` when skills.sh does not list it. Anything that
+/// does not look as expected is an error, because "could not read it" is not "nobody rated it".
+async fn ratings_page(
     http: &HttpClient,
     skills_sh_base: &str,
     owner: &str,
     repo: &str,
     name: &str,
-) -> Result<Vec<Audit>> {
-    let path = format!("/{owner}/{repo}/{}", encode_path(name));
+) -> Result<Option<RatingsPage>> {
+    let unreadable = || SkillError::Other("Could not read the safety ratings.".into());
     let base = skills_sh_base.trim_end_matches('/');
+    let path = format!("/{owner}/{repo}/{}", percent_encode(name));
     let page = match http
         .get_bytes(&format!("{base}{path}"), MAX_JSON_BYTES)
         .await
     {
         Ok(page) => page,
-        // skills.sh does not list this skill, so nobody rated it there.
-        Err(SkillError::NotFound(_)) => return Ok(Vec::new()),
+        Err(SkillError::NotFound(_)) => return Ok(None),
         Err(err) => return Err(err),
     };
     let page = String::from_utf8_lossy(&page);
-    let mut audits = Vec::new();
-    for (id, provider) in [
-        ("agent-trust-hub", "Agent Trust Hub"),
-        ("socket", "Socket"),
-        ("snyk", "Snyk"),
-    ] {
-        // The page may spell the skill's name its own way, so take the link from there.
-        let Some((before, rest)) = page.split_once(&format!("/security/{id}\"")) else {
-            continue;
+
+    // This is above everything that a skill's author can write on the page.
+    let address = between(&page, "rel=\"canonical\" href=\"", "\"").ok_or_else(unreadable)?;
+    let is_this_skill = address
+        .split_once("://")
+        .and_then(|(_, rest)| rest.find('/').map(|at| &rest[at..]))
+        .is_some_and(|there| there.eq_ignore_ascii_case(&path));
+    if !is_this_skill {
+        return Err(unreadable());
+    }
+
+    // The cards come last. A heading in the skill's own text ends with another tag.
+    let Some((_, cards)) = page.rsplit_once("Security Audits</div>") else {
+        let title = between(&page, "<h1", "</h1>").unwrap_or_default();
+        return if title.contains("available in this repository") {
+            Ok(None)
+        } else {
+            Err(unreadable())
         };
-        let start = before.rsplit('"').next().unwrap_or_default();
-        if !start.starts_with('/') {
-            return Err(SkillError::Other(format!(
-                "Could not read the rating by {provider}."
-            )));
+    };
+    let (cards, _) = cards.split_once("</main>").ok_or_else(unreadable)?;
+
+    let mut audits = Vec::new();
+    let mut own_path = None;
+    for card in cards.split("href=\"").skip(1) {
+        let (link, card) = card.split_once('"').ok_or_else(unreadable)?;
+        let (skill, provider) = link.split_once("/security/").ok_or_else(unreadable)?;
+        if !skill.eq_ignore_ascii_case(&path) {
+            return Err(unreadable());
         }
-        let link = format!("{start}/security/{id}");
-        let badge = rest
+        let badge = card
             .split_once("</a>")
             .and_then(|(card, _)| last_text(card));
         let risk = match badge {
             Some("Pass") => Risk::Low,
-            Some(badge @ ("Warn" | "Fail")) => {
-                // Both cover more than one level. Without the exact one, expect the worse.
+            Some("Warn" | "Fail") => {
                 let details = http
                     .get_bytes(&format!("{base}{link}"), MAX_JSON_BYTES)
                     .await?;
                 match risk_on_page(&String::from_utf8_lossy(&details)) {
-                    Risk::Unknown if badge == "Warn" => Risk::High,
+                    // Both words cover more than one level, and not every provider tells which.
                     Risk::Unknown => Risk::Critical,
                     exact => exact,
                 }
             }
-            _ => {
-                return Err(SkillError::Other(format!(
-                    "Could not read the rating by {provider}."
-                )));
-            }
+            _ => return Err(unreadable()),
         };
         audits.push(Audit {
-            provider: provider.into(),
+            provider: provider_name(provider).to_owned(),
             risk,
         });
+        own_path = Some(skill);
     }
-    Ok(audits)
+    let (owner, repo) = own_path
+        .and_then(|path| path.strip_prefix('/')?.rsplit_once('/'))
+        .and_then(|(source, _)| split_owner_repo(source))
+        .ok_or_else(unreadable)?;
+    let own_name = own_path.and_then(|path| path.rsplit('/').next());
+    // Only the capitals can differ, and only plain names have any that matter.
+    let name = own_name
+        .filter(|own| own.eq_ignore_ascii_case(name))
+        .unwrap_or(name);
+    Ok(Some(RatingsPage {
+        owner: owner.to_owned(),
+        repo: repo.to_owned(),
+        name: name.to_owned(),
+        audits,
+    }))
+}
+
+fn between<'a>(text: &'a str, start: &str, end: &str) -> Option<&'a str> {
+    let (_, rest) = text.split_once(start)?;
+    Some(rest.split_once(end)?.0)
 }
 
 /// `<dt>Risk Level</dt><dd>CRITICAL</dd>`
 fn risk_on_page(page: &str) -> Risk {
-    let level = page
-        .split_once("Risk Level</dt>")
-        .and_then(|(_, rest)| rest.split_once("</dd>"))
-        .and_then(|(value, _)| value.rsplit('>').next());
+    let level =
+        between(page, "Risk Level</dt>", "</dd>").and_then(|value| value.rsplit('>').next());
     parse_risk(level)
 }
 
@@ -297,97 +341,70 @@ fn last_text(html: &str) -> Option<&str> {
         .find(|text| !text.is_empty())
 }
 
+fn provider_name(id: &str) -> &str {
+    match id {
+        "ath" | "agent-trust-hub" => "Agent Trust Hub",
+        "socket" => "Socket",
+        "snyk" => "Snyk",
+        other => other,
+    }
+}
+
+/// One rating per provider, the worst one, with the well-known providers first.
+pub(crate) fn worst(audits: Vec<Audit>) -> Vec<Audit> {
+    let place = |provider: &str| {
+        ["Agent Trust Hub", "Socket", "Snyk"]
+            .iter()
+            .position(|known| *known == provider)
+            .unwrap_or(usize::MAX)
+    };
+    let mut worst: Vec<Audit> = Vec::new();
+    for audit in audits {
+        match worst.iter_mut().find(|a| a.provider == audit.provider) {
+            Some(same) => same.risk = same.risk.max(audit.risk),
+            None => worst.push(audit),
+        }
+    }
+    worst.sort_by(|a, b| {
+        place(&a.provider)
+            .cmp(&place(&b.provider))
+            .then_with(|| a.provider.cmp(&b.provider))
+    });
+    worst
+}
+
+/// What the audit service has for each of `names`.
 pub(crate) async fn audits_from_service(
     http: &HttpClient,
     audit_base: &str,
     owner: &str,
     repo: &str,
     names: &[String],
-) -> Result<Vec<Audit>> {
-    let mut unique: Vec<&str> = Vec::new();
-    for name in names {
-        if !name.is_empty() && !name.contains('\0') && !unique.contains(&name.as_str()) {
-            unique.push(name.as_str());
-        }
-    }
-    if unique.is_empty() {
-        return Ok(Vec::new());
-    }
-
-    let fut = async {
+) -> Result<HashMap<String, Vec<Audit>>> {
+    let look_up = async {
         validate_github_owner(owner)?;
         validate_github_repo(repo)?;
-        let source = format!("{}/{}", owner, repo);
-        let skills_param = unique
-            .iter()
-            .map(|n| percent_encode(n))
-            .collect::<Vec<_>>()
-            .join(",");
+        let skills: Vec<_> = names.iter().map(|name| percent_encode(name)).collect();
         let url = format!(
             "{}/audit?source={}&skills={}",
             audit_base.trim_end_matches('/'),
-            percent_encode(&source),
-            skills_param
+            percent_encode(&format!("{owner}/{repo}")),
+            skills.join(",")
         );
-        let map: HashMap<String, HashMap<String, AuditEntry>> =
+        let found: HashMap<String, HashMap<String, AuditEntry>> =
             http.get_json(&url, MAX_AUDIT_BYTES).await?;
-        Ok::<_, SkillError>(parse_audit_map(map, &unique))
+        let audits = found.into_iter().map(|(name, providers)| {
+            let audits = providers.into_iter().map(|(id, entry)| Audit {
+                provider: provider_name(&id).to_owned(),
+                risk: parse_risk(entry.risk.as_deref()),
+            });
+            (name, worst(audits.collect()))
+        });
+        Ok(audits.collect())
     };
-
-    tokio::time::timeout(Duration::from_secs(5), fut)
+    tokio::time::timeout(Duration::from_secs(5), look_up)
         .await
         .map_err(|_| SkillError::Offline("The audit check timed out.".into()))?
-}
-
-fn parse_audit_map(
-    map: HashMap<String, HashMap<String, AuditEntry>>,
-    names: &[&str],
-) -> Vec<Audit> {
-    let mut merged: HashMap<String, (u8, Risk)> = HashMap::new();
-    let mut matched_any = false;
-
-    let mut merge_providers = |providers: HashMap<String, AuditEntry>| {
-        for (key, entry) in providers {
-            let (order, provider) = match key.as_str() {
-                "ath" => (0, "Agent Trust Hub".to_owned()),
-                "socket" => (1, "Socket".to_owned()),
-                "snyk" => (2, "Snyk".to_owned()),
-                other => (3, other.to_owned()),
-            };
-            let risk = parse_risk(entry.risk.as_deref());
-            merged
-                .entry(provider)
-                .and_modify(|(_, existing)| {
-                    if risk > *existing {
-                        *existing = risk;
-                    }
-                })
-                .or_insert((order, risk));
-        }
-    };
-
-    let mut fallback: Option<HashMap<String, AuditEntry>> = None;
-    for (skill_name, providers) in map {
-        if names.contains(&skill_name.as_str()) {
-            matched_any = true;
-            merge_providers(providers);
-        } else if fallback.is_none() {
-            fallback = Some(providers);
-        }
-    }
-    if !matched_any
-        && names.len() == 1
-        && let Some(providers) = fallback
-    {
-        merge_providers(providers);
-    }
-
-    let mut out: Vec<(u8, Audit)> = merged
-        .into_iter()
-        .map(|(provider, (order, risk))| (order, Audit { provider, risk }))
-        .collect();
-    out.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.provider.cmp(&b.1.provider)));
-    out.into_iter().map(|(_, audit)| audit).collect()
 }
 
 pub(crate) fn parse_risk(raw: Option<&str>) -> Risk {

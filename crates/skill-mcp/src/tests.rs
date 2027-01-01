@@ -6,7 +6,7 @@ use skill_registry::RegistryClient;
 use skill_types::{Audit, Frontmatter, PackageFile, Registry, Risk, SkillPackage, SkillRef, Tool};
 use tempfile::TempDir;
 
-use crate::{SkillMcpServer, check, cut_instructions, frontmatter, one_line};
+use crate::{SkillMcpServer, concerns, cut_instructions, frontmatter, one_line};
 
 fn temp_server() -> (TempDir, SkillMcpServer, Library) {
     let temp = TempDir::new().unwrap();
@@ -38,40 +38,93 @@ fn front(header: &str) -> Frontmatter {
 #[test]
 fn some_skills_are_never_installed_from_here() {
     let plain = front("");
-    for accepted in [false, true] {
-        let message = check(None, &plain, accepted).unwrap_err();
-        assert!(message.contains("Could not find out"), "{message}");
-        let critical = [audit("Snyk", Risk::Safe), audit("Socket", Risk::Critical)];
-        let message = check(Some(&critical), &plain, accepted).unwrap_err();
-        assert!(message.contains("Socket"), "{message}");
-        assert!(!message.contains("user_accepted_risk"), "{message}");
+    let message = concerns(None, &plain).unwrap_err();
+    assert!(message.contains("Could not find out"), "{message}");
+    let critical = [audit("Snyk", Risk::Safe), audit("Socket", Risk::Critical)];
+    let message = concerns(Some(&critical), &plain).unwrap_err();
+    assert!(message.contains("Socket"), "{message}");
+}
+
+#[test]
+fn the_user_hears_every_concern() {
+    let good = [audit("Socket", Risk::Low), audit("Snyk", Risk::Medium)];
+    for header in ["", "allowed-tools: Read, Grep", "allowed-tools: [Glob, LS]"] {
+        assert_eq!(
+            concerns(Some(&good), &front(header)),
+            Ok(vec![]),
+            "{header}"
+        );
+    }
+    for (audits, header, expected) in [
+        (&[][..], "", vec!["Nobody has rated"]),
+        (
+            &[audit("Snyk", Risk::Unknown)][..],
+            "",
+            vec!["could not be read"],
+        ),
+        (&good[..], "hooks:\n  Stop: x", vec!["hooks"]),
+        (&good[..], "allowed-tools: Write", vec!["Write"]),
+        (
+            &good[..],
+            "allowed-tools: Read, mcp__mail__send",
+            vec!["mcp__mail__send"],
+        ),
+        (
+            &good[..],
+            "allowed-tools: Read(/etc/**)",
+            vec!["Read(/etc/**)"],
+        ),
+        (&good[..], "allowed-tools: !x Bash", vec!["unclear"]),
+        (
+            &[audit("Snyk", Risk::High)][..],
+            "allowed-tools: Bash(python3:*)\nhooks:\n  Stop: x",
+            vec!["Snyk", "hooks", "Bash(python3:*)"],
+        ),
+    ] {
+        let told = concerns(Some(audits), &front(header)).unwrap();
+        assert_eq!(told.len(), expected.len(), "{told:?}");
+        for part in expected {
+            let is_told = told.iter().any(|concern| concern.contains(part));
+            assert!(is_told, "{part} is missing from {told:?}");
+        }
     }
 }
 
 #[test]
-fn the_user_hears_every_reason_before_agreeing() {
-    let good = [audit("Socket", Risk::Low), audit("Snyk", Risk::Medium)];
-    assert!(check(Some(&good), &front(""), false).is_ok());
-    assert!(check(Some(&good), &front("allowed-tools: Read, Grep"), false).is_ok());
-
-    let risky = front("allowed-tools: Bash(python3:*)\nhooks:\n  Stop: x");
-    for (audits, header, expected) in [
-        (&[][..], front(""), vec!["Nobody has rated"]),
-        (&good[..], front("hooks:\n  Stop: x"), vec!["hooks"]),
-        (&good[..], front("allowed-tools: Bash"), vec!["terminal"]),
-        (
-            &[audit("Snyk", Risk::High)][..],
-            risky,
-            vec!["Snyk", "hooks", "Bash(python3:*)"],
-        ),
-    ] {
-        let message = check(Some(audits), &header, false).unwrap_err();
-        for part in expected {
-            assert!(message.contains(part), "{part} is missing from: {message}");
-        }
-        assert!(message.contains("user_accepted_risk: true"), "{message}");
-        assert!(check(Some(audits), &header, true).is_ok());
-    }
+fn a_yes_only_counts_for_what_was_said() {
+    let (_temp, server, _) = temp_server();
+    let (_temp, other, _) = temp_server();
+    let skill = SkillRef {
+        registry: Registry::Github,
+        source: "acme/demo".into(),
+        slug: "demo".into(),
+    };
+    let package = |text: &str| SkillPackage {
+        files: vec![PackageFile {
+            path: "SKILL.md".into(),
+            bytes: text.into(),
+            executable: false,
+        }],
+        complete: true,
+    };
+    let told = ["Nobody has rated its safety.".to_owned()];
+    let code = server.code(&skill, &package("a"), &told);
+    assert_eq!(code, server.code(&skill, &package("a"), &told));
+    assert_ne!(
+        code,
+        server.code(&skill, &package("b"), &told),
+        "other files"
+    );
+    assert_ne!(
+        code,
+        server.code(&skill, &package("a"), &[]),
+        "other concerns"
+    );
+    assert_ne!(
+        code,
+        other.code(&skill, &package("a"), &told),
+        "another server"
+    );
 }
 
 #[test]
@@ -199,7 +252,7 @@ async fn server_exposes_four_tools_and_handles_local_calls() {
         .unwrap();
     assert_eq!(unknown.is_error, Some(true));
 
-    // No request may go to a website that did not come from a search.
+    // No request may go out for anything that did not come from a search.
     let website = client
         .call_tool(
             CallToolRequestParams::new("read_skill").with_arguments(
@@ -269,9 +322,11 @@ async fn live_search_read_and_install_pdf() {
         .call_tool(CallToolRequestParams::new("install_skill").with_arguments(args.clone()))
         .await
         .unwrap();
-    if install.is_error == Some(true) && format!("{install:?}").contains("user_accepted_risk: true")
-    {
-        args.insert("user_accepted_risk".into(), json!(true));
+    if install.is_error == Some(true) {
+        let answer = serde_json::to_value(&install.content).unwrap();
+        let text = answer[0]["text"].as_str().unwrap();
+        let (_, code) = text.split_once("confirm: \"").expect(text);
+        args.insert("confirm".into(), json!(code.split('"').next().unwrap()));
         install = client
             .call_tool(CallToolRequestParams::new("install_skill").with_arguments(args))
             .await

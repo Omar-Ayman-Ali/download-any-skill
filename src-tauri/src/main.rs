@@ -69,6 +69,12 @@ async fn install(
     if !accept_risk {
         let audits = audits
             .map_err(|_| SkillError::Risky("Could not check whether this skill is safe.".into()))?;
+        if let Some(audit) = audits.iter().find(|audit| audit.risk == Risk::Unknown) {
+            return Err(SkillError::Risky(format!(
+                "Could not read the safety rating by {}.",
+                audit.provider
+            )));
+        }
         if let Some(audit) = audits.iter().find(|audit| audit.risk == Risk::Critical) {
             return Err(SkillError::Risky(format!(
                 "{} rates this skill as a critical risk.",

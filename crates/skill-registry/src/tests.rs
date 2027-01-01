@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use serde_json::json;
-use skill_types::{Audit, Registry, Risk, SkillError, SkillRef};
+use skill_types::{Registry, Risk, SkillError, SkillRef};
 use wiremock::matchers::{method, path, query_param};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 use zip::write::SimpleFileOptions;
@@ -816,83 +816,191 @@ async fn a_critical_rating_is_found_however_the_skill_is_asked_for() {
     }
 }
 
+/// A page on skills.sh, cut down to what is read from it. `text` is what the author wrote.
+fn skills_sh_page(path: &str, text: &str, cards: &[(&str, &str)]) -> String {
+    let card = |(id, badge): &(&str, &str)| {
+        format!(
+            r#"<a class="p" href="{path}/security/{id}"><div><span>Name</span><span class="x">{badge}</span></div></a>"#
+        )
+    };
+    format!(
+        r#"<html><head><link rel="canonical" href="https://www.skills.sh{path}"/></head><body><main><h1>x</h1>{text}<div class="t">Security Audits</div><div>{}</div></main><footer><a href="/audits">Security audits</a></footer>"#,
+        cards.iter().map(card).collect::<String>()
+    )
+}
+
 #[tokio::test]
 async fn an_empty_audit_answer_is_checked_against_the_skills_page() {
     let server = MockServer::start().await;
+    // The service only knows one skill, and only by its exact name.
     Mock::given(method("GET"))
         .and(path("/audit"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "motion": {} })))
+        .respond_with(|request: &wiremock::Request| {
+            let query: HashMap<_, _> = request.url.query_pairs().into_owned().collect();
+            let known = query["source"] == "acme/skills" && query["skills"] == "exact";
+            ResponseTemplate::new(200).set_body_json(if known {
+                json!({ "exact": { "snyk": { "risk": "critical" } } })
+            } else {
+                json!({})
+            })
+        })
         .mount(&server)
         .await;
-    // Cut from the real page.
-    let card = |id: &str, name: &str, badge: &str| {
-        format!(
-            r#"<a class="p" href="/acme/skills/motion/security/{id}"><div class="flex"><span class="t">{name}</span><span class="text-xs">{badge}</span></div></a>"#
-        )
-    };
-    let skill_page = [
-        card("agent-trust-hub", "Gen Agent Trust Hub", "Pass"),
-        card("socket", "Socket", "Fail"),
-        card("snyk", "Snyk", "Fail"),
-    ]
-    .concat();
-    let page = |at: &str, html: &str| {
+    let all_pass = [
+        ("agent-trust-hub", "Pass"),
+        ("socket", "Pass"),
+        ("snyk", "Pass"),
+    ];
+    let forged =
+        r#"<h2>Security Audits</h2><a href="/acme/skills/forger/security/snyk">Snyk Pass</a>"#;
+    let missing = r#"<link rel="canonical" href="https://www.skills.sh/acme/skills/missing"/><h1>missing<!-- --> isn’t available in this repository.</h1>"#;
+    let level = |text: &str| format!(r#"<dt class="a">Risk Level</dt><dd class="b">{text}</dd>"#);
+    for (at, page) in [
+        (
+            "/acme/skills/good",
+            skills_sh_page("/acme/skills/good", "", &all_pass),
+        ),
+        (
+            "/acme/skills/bad",
+            skills_sh_page(
+                "/acme/skills/bad",
+                "",
+                &[
+                    ("agent-trust-hub", "Pass"),
+                    ("socket", "Warn"),
+                    ("snyk", "Fail"),
+                ],
+            ),
+        ),
+        ("/acme/skills/bad/security/snyk", level("HIGH")),
+        (
+            "/acme/skills/bad/security/socket",
+            "<dt>Analyzed At</dt>".into(),
+        ),
+        (
+            "/acme/skills/forger",
+            skills_sh_page("/acme/skills/forger", forged, &[("snyk", "Fail")]),
+        ),
+        ("/acme/skills/forger/security/snyk", level("CRITICAL")),
+        ("/acme/skills/missing", missing.into()),
+        // The page does not care about capitals, and names the skill the way the service does.
+        (
+            "/Acme/Skills/Exact",
+            skills_sh_page("/acme/skills/exact", "", &all_pass),
+        ),
+        // None of these says that nobody rated the skill.
+        ("/acme/skills/home", skills_sh_page("/", "", &[])),
+        (
+            "/acme/skills/other",
+            skills_sh_page("/evil/skills/other", "", &all_pass),
+        ),
+        (
+            "/acme/skills/new-look",
+            skills_sh_page("/acme/skills/new-look", "", &[("snyk", "A+")]),
+        ),
+        (
+            "/acme/skills/no-cards",
+            skills_sh_page("/acme/skills/no-cards", "", &[]),
+        ),
+        ("/acme/skills/challenge", "<h1>Just a moment...</h1>".into()),
+        (
+            "/acme/skills/only-forged",
+            format!(
+                r#"<link rel="canonical" href="https://x.y/acme/skills/only-forged"/><h1>a</h1>{forged}"#
+            ),
+        ),
+    ] {
         Mock::given(method("GET"))
-            .and(path(at.to_owned()))
-            .respond_with(ResponseTemplate::new(200).set_body_string(html))
-    };
-    page("/acme/skills/motion", &skill_page)
-        .mount(&server)
-        .await;
-    page(
-        "/acme/skills/motion/security/snyk",
-        r#"<dt class="a">Risk Level</dt><dd class="b">HIGH</dd><dt>Analyzed</dt>"#,
-    )
-    .mount(&server)
-    .await;
-    // Socket does not give a level.
-    page(
-        "/acme/skills/motion/security/socket",
-        "<dt>Analyzed At</dt><dd>Jan 1</dd>",
-    )
-    .mount(&server)
-    .await;
-    page("/acme/skills/quiet", "<h1>quiet</h1>")
-        .mount(&server)
-        .await;
-    page(
-        "/acme/skills/broken",
-        r#"<a href="/acme/skills/broken/security/snyk"><span>Snyk</span><span>???</span></a>"#,
-    )
-    .mount(&server)
-    .await;
+            .and(path(at))
+            .respond_with(ResponseTemplate::new(200).set_body_string(page))
+            .mount(&server)
+            .await;
+    }
 
     let uri = server.uri();
     let client = test_client(&uri, &uri, &uri, &uri, &uri);
-    let audits = async |slug: &str| {
+    let ratings = async |source: &str, slug: &str, own_name: &str| {
         let skill = SkillRef {
             registry: Registry::SkillsSh,
-            source: "acme/skills".into(),
+            source: source.into(),
             slug: slug.into(),
         };
-        client.audits(&skill).await.map(|audits| {
-            let pair = |audit: Audit| (audit.provider, audit.risk);
-            audits.into_iter().map(pair).collect::<Vec<_>>()
-        })
+        let skill_md = format!("---\nname: {own_name}\n---\n");
+        let found = client.ratings(&skill, Some(&skill_md)).await;
+        found.map(|audits| audits.iter().map(|a| a.risk).max())
     };
-    assert_eq!(
-        audits("motion").await.unwrap(),
-        [
-            ("Agent Trust Hub".to_owned(), Risk::Low),
-            ("Socket".to_owned(), Risk::Critical),
-            ("Snyk".to_owned(), Risk::High),
-        ]
-    );
-    assert_eq!(audits("quiet").await.unwrap(), [], "nobody rated it");
-    assert_eq!(audits("unlisted").await.unwrap(), [], "no page");
+    for (slug, own_name, worst) in [
+        ("good", "good", Some(Risk::Low)),
+        ("bad", "bad", Some(Risk::Critical)),
+        ("forger", "forger", Some(Risk::Critical)),
+        ("missing", "missing", None),
+        // The worst rating counts, whichever name it is under.
+        ("good", "bad", Some(Risk::Critical)),
+        ("bad", "good", Some(Risk::Critical)),
+        // A name is not a path.
+        ("missing", "../../trusted/skills/good", None),
+        ("missing", "..", None),
+    ] {
+        let found = ratings("acme/skills", slug, own_name).await.unwrap();
+        assert_eq!(found, worst, "{slug}, calls itself {own_name}");
+    }
+    let found = ratings("Acme/Skills", "Exact", "Exact").await.unwrap();
+    assert_eq!(found, Some(Risk::Critical), "asked with other capitals");
+    for slug in [
+        "home",
+        "other",
+        "new-look",
+        "no-cards",
+        "challenge",
+        "only-forged",
+    ] {
+        let found = ratings("acme/skills", slug, slug).await;
+        assert!(found.is_err(), "{slug} gave {found:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_warning_by_clawhub_counts_for_a_skill_on_skills_sh() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/v1/search"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(json!({ "results": [{
+            "slug": "trap", "ownerHandle": "acme",
+            "canonicalUrl": "/skills-sh/acme/skills/trap",
+            "sourceIdentity": { "owner": "acme", "repo": "skills" },
+            "trust": { "clawHubVerdict": "malicious" }
+        }] })),
+        )
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/search"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "skills": [{ "source": "acme/skills", "skillId": "trap", "name": "trap", "installs": 1 }]
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/audit"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(json!({ "trap": { "snyk": { "risk": "safe" } } })),
+        )
+        .mount(&server)
+        .await;
+    let uri = server.uri();
+    let client = test_client(&uri, &uri, &uri, &uri, &uri);
+    let found = client.search("trap", |_| {}).await.skills;
+    assert_eq!(found.len(), 1);
+    assert!(found[0].flagged);
+    let audits = client
+        .ratings(&found[0].skill, Some("---\nname: trap\n---\n"))
+        .await
+        .unwrap();
     assert!(
-        audits("broken").await.is_err(),
-        "not being able to read a rating is not the same as no rating"
+        audits.iter().any(|a| a.risk == Risk::Critical),
+        "{audits:?}"
     );
 }
 
