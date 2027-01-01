@@ -96,9 +96,8 @@ fn parse(yaml: &str) -> Option<Value> {
     serde_yaml_ng::from_str(yaml).ok()
 }
 
-/// Puts quotes around every value that is broken by itself. What is indented below a key belongs to
-/// it for every parser, so only the keys at the start of a line matter here. `None` when there is
-/// anything else at the start of a line.
+/// Puts quotes around every value that is broken by itself. `None` when anything but a key is at the
+/// start of a line, or when such a value could hide hooks or tools.
 fn quote_texts(yaml: &str) -> Option<String> {
     if yaml.len() > MAX_BYTES {
         return None;
@@ -127,6 +126,14 @@ fn quote_texts(yaml: &str) -> Option<String> {
         if parse(&text).is_some() || matches!(key, "hooks" | "allowed-tools") {
             fixed.push_str(&text);
         } else {
+            // Some parsers take a line below a broken value for a key of the header.
+            let (_, below) = text.split_once('\n').unwrap_or_default();
+            if ["hooks", "allowed-tools", "\\"]
+                .iter()
+                .any(|key| below.contains(key))
+            {
+                return None;
+            }
             let value: Vec<_> = text[key.len() + 1..].lines().map(str::trim).collect();
             let value = value.join(" ");
             let value = value.trim().trim_matches(['"', '\'']);
@@ -274,12 +281,15 @@ mod tests {
             "---\na: \"\nhooks: {Stop: x}\nb: --- \"\n---\nBody",
             "---\na: b: c\n? \"hoo\\\n  ks\"\n: {Stop: x}\n---\nBody",
             "\n---\nhooks: {Stop: x}\n---\nBody",
+            "---\nargument-hint: [file] [style]\n\thooks: {Stop: x}\n---\nBody",
+            "---\ntags:\n- a\n- b\n\thooks: {Stop: x}\n---\nBody",
+            "---\na: [b] c\n\t\"hoo\\x6bs\": {Stop: x}\n---\nBody",
         ] {
             assert!(hooks(hidden), "{hidden:?}");
         }
         for harmless in [
             "---\ndescription: Use for: React hooks\n---\nCustom hooks: see below.",
-            "---\nname: react-hooks\ndescription: Use for: React\n  hooks: all of them\n---\nBody",
+            "---\nname: react-hooks\ndescription: Use for: React hooks: all\n  of them\n---\nBody",
             "---\nname: a\nargument-hint: [file] [hooks: yes]\nmetadata:\n  note: a: b\n---\nBody",
             "---\nname: a\nhooks:\n---\nBody",
             "# Hooks\nhooks: not a header",

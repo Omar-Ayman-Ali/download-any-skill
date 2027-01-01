@@ -155,8 +155,9 @@ Skills are instructions and scripts from strangers.
 - ClawHub warns about skills from skills.sh only in its search results. Remember that until the app closes.
 - Agents read headers with other YAML parsers. Many real headers are broken by a colon in the description, so
   those are read as if the text had quotes. When a header is still not plain (tags, merge keys, odd line breaks,
-  more than 16 kB), expect hooks and any tool. Measured on 878 real skills: none was taken for a bad one. Huge
-  headers are not parsed at all: that takes minutes.
+  more than 16 kB, hooks below a broken value), expect hooks and any tool. Compared with Bun, `yaml` and `js-yaml`
+  on 270,000 made-up headers: no hooks got past. On 879 real skills: none was taken for a bad one. Huge headers
+  are not parsed at all: that takes minutes.
 - Show audit results, the tools a skill pre-approves, and whether it has hooks. Only a `critical` result, or
   audits that could not be checked, adds a confirmation, so normal installs stay one click.
 
